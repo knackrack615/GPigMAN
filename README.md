@@ -2,6 +2,11 @@
 
 By [Knackrack615](https://github.com/knackrack615).
 
+> [!NOTE]
+> **Built with AI assistance.** Every commit an AI agent helped make ends with
+> `Co-Authored-By: Flying Egg Fan <ai@knackrack615.me>`, so you can see exactly which changes were AI-driven:
+> `git log --grep="Flying Egg Fan"`. If you don't like that: womp womp, don't use it.
+
 A mod for the Steam version of **G-Force** (2009). It loads as `d3d9.dll` and adds an in-game menu for inspecting and
 messing with the game: player, inventory, enemies, objects, levels. It also has optional display and frame-rate fixes.
 An AI agent can drive it too, over MCP.
