@@ -14,7 +14,6 @@ An AI agent can drive it too, over MCP.
 3. Start the game and press **Insert** to open the menu. Settings are in the Settings tab; Save writes them to
    `gforce_fix.ini`.
 
-Back up your saves (`DATA0` to `DATA4` in the game folder) before you experiment, because the game autosaves.
 To uninstall, delete `d3d9.dll`, `gforce_fix.ini` and `gforce_fix.log`.
 
 Only the Steam release of `GForce.exe` is supported. On any other build, the game-specific features stay off.
