@@ -20,7 +20,11 @@ copy /y tools\d3d9proxy\gforce_fix.ini out\ >nul
 copy /y tools\gpigmcp\out\gpigmcp.exe out\gpigmcp\ >nul
 copy /y tools\gpigmcp\gpigmcp.exe.config out\gpigmcp\ >nul
 copy /y tools\gpigmcp\gpigmcp.ini out\gpigmcp\ >nul
-if not exist out\gpigmcp\gpigmcp.ini (echo Copying the output failed. & exit /b 1)
+mkdir out\GPigMAN-licenses
+copy /y LICENSE out\GPigMAN-licenses\LICENSE.txt >nul
+copy /y NOTICE out\GPigMAN-licenses\NOTICE.txt >nul
+copy /y tools\d3d9proxy\imgui\LICENSE.txt out\GPigMAN-licenses\imgui-LICENSE.txt >nul
+if not exist out\GPigMAN-licenses\imgui-LICENSE.txt (echo Copying the output failed. & exit /b 1)
 echo.
 echo Done. Copy everything in out\ into the G-Force folder, next to GForce.exe.
 endlocal

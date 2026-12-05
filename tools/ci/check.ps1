@@ -19,7 +19,8 @@ $ProgressPreference = 'SilentlyContinue'
 $out = Join-Path $Root 'out'
 
 # 1. layout
-foreach ($f in 'd3d9.dll', 'gforce_fix.ini', 'gpigmcp\gpigmcp.exe', 'gpigmcp\gpigmcp.exe.config', 'gpigmcp\gpigmcp.ini') {
+foreach ($f in 'd3d9.dll', 'gforce_fix.ini', 'gpigmcp\gpigmcp.exe', 'gpigmcp\gpigmcp.exe.config', 'gpigmcp\gpigmcp.ini',
+               'GPigMAN-licenses\LICENSE.txt', 'GPigMAN-licenses\NOTICE.txt', 'GPigMAN-licenses\imgui-LICENSE.txt') {
     if (-not (Test-Path (Join-Path $out $f))) { throw "missing out\$f (run build.cmd first)" }
 }
 Write-Host "layout: ok"

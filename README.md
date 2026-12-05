@@ -18,7 +18,7 @@ An AI agent can drive it too, over MCP.
 3. Start the game and press **Insert** to open the menu. Settings are in the Settings tab; Save writes them to
    `gforce_fix.ini`.
 
-To uninstall, delete `d3d9.dll`, `gforce_fix.ini`, `gforce_fix.log` and the `gpigmcp` folder.
+To uninstall, delete `d3d9.dll`, `gforce_fix.ini`, `gforce_fix.log` and the `gpigmcp` and `GPigMAN-licenses` folders.
 
 Only the Steam release of `GForce.exe` is supported. On any other build, the game-specific features stay off.
 
