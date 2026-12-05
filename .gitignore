@@ -1,0 +1,15 @@
+# Build output
+out/
+*.obj
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.log
+
+# Local only: project notes, reverse-engineering helpers, Claude Code settings
+/docs/
+/tools/probe/
+/tools/*.ps1
+/.claude/

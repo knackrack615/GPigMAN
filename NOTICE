@@ -1,0 +1,27 @@
+GPigMAN
+Copyright (C) 2026 Knackrack615 (https://github.com/knackrack615)
+Source code: https://github.com/knackrack615/GPigMAN
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General
+Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details. You should have received a copy of it in the file LICENSE; if not, see <https://www.gnu.org/licenses/>.
+
+
+Additional term under section 7(b) of the GNU Affero General Public License, version 3
+
+Every copy of GPigMAN and every work that contains it or any part of it, including modified versions, must preserve
+the author attributions in that material: this NOTICE file, the "By Knackrack615" line of the README, and the
+copyright lines at the top of the source files. A work that displays Appropriate Legal Notices (for example in an
+about, credits or license screen) must include this attribution in them:
+
+    Based on GPigMAN by Knackrack615 (https://github.com/knackrack615)
+
+
+Third-party code
+
+tools/d3d9proxy/imgui: Dear ImGui v1.93.0, Copyright (c) 2014-2026 Omar Cornut, MIT License
+(tools/d3d9proxy/imgui/LICENSE.txt).
