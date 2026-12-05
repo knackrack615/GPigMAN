@@ -1,7 +1,5 @@
 # GPigMAN
 
-By [Knackrack615](https://github.com/knackrack615).
-
 > [!NOTE]
 > **Built with AI assistance.** Look for the `Co-Authored-By` line in the commits to see which changes were
 > AI-driven. If you don't like that, womp womp, don't use it.
@@ -76,5 +74,5 @@ Turning **MCP server** off in the menu disconnects the agent at once. Raw memory
 ## License
 
 AGPL-3.0-or-later, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Anyone who shares a modified version, or runs one
-as an online service, has to publish its source under the same license and keep the credit to Knackrack615. Dear
-ImGui (`tools/d3d9proxy/imgui`) is MIT licensed, © Omar Cornut.
+as an online service, has to publish its source under the same license, crediting the original GPigMAN by
+Knackrack615 (see NOTICE). Dear ImGui (`tools/d3d9proxy/imgui`) is MIT licensed, © Omar Cornut.
