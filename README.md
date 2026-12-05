@@ -4,7 +4,7 @@ By [Knackrack615](https://github.com/knackrack615).
 
 > [!NOTE]
 > **Built with AI assistance.** Look for the `Co-Authored-By` line in the commits to see which changes were
-> AI-driven. If you don't like that: womp womp, don't use it.
+> AI-driven. If you don't like that, womp womp, don't use it.
 
 A mod for the Steam version of **G-Force** (2009). It loads as `d3d9.dll` and adds an in-game menu for inspecting and
 messing with the game: player, inventory, enemies, objects, levels. It also has optional display and frame-rate fixes.
