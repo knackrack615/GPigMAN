@@ -8,13 +8,13 @@ An AI agent can drive it too, over MCP.
 
 ## Install
 
-1. Get `d3d9.dll` and `gforce_fix.ini` from the Releases page, or build them yourself (see below).
-2. Copy both into the game folder, next to `GForce.exe`. That's usually
+1. Download the zip from the Releases page, or build it yourself (see below).
+2. Copy everything in it into the game folder, next to `GForce.exe`. That's usually
    `C:\Program Files (x86)\Steam\steamapps\common\G-Force\`.
 3. Start the game and press **Insert** to open the menu. Settings are in the Settings tab; Save writes them to
    `gforce_fix.ini`.
 
-To uninstall, delete `d3d9.dll`, `gforce_fix.ini` and `gforce_fix.log`.
+To uninstall, delete `d3d9.dll`, `gforce_fix.ini`, `gforce_fix.log` and the `gpigmcp` folder.
 
 Only the Steam release of `GForce.exe` is supported. On any other build, the game-specific features stay off.
 
@@ -23,20 +23,19 @@ Only the Steam release of `GForce.exe` is supported. On any other build, the gam
 You need Windows and Visual Studio 2022 (any edition, Community works) with the **Desktop development with C++**
 workload.
 
-- Mod: run `tools\d3d9proxy\build.cmd`. Output: `tools\d3d9proxy\out\d3d9.dll` and `gforce_fix.ini`.
-- MCP bridge: run `tools\gpigmcp\build.cmd`. Output: `tools\gpigmcp\out\`. It only uses .NET Framework 4.8, which
-  comes with Windows 10 and 11.
+Run `build.cmd` in the repo root. It builds the mod and the MCP bridge into `out\`, with the same layout as the
+release zip.
 
 ## Connect an AI agent (MCP)
 
-`gpigmcp.exe` serves GPigMAN as an MCP server (Streamable HTTP), so an agent can read the game state and use the
-menu's actions.
+`gpigmcp\gpigmcp.exe` serves GPigMAN as an MCP server (Streamable HTTP), so an agent can read the game state and use
+the menu's actions.
 
-1. Copy `gpigmcp.exe`, `gpigmcp.exe.config` and `gpigmcp.ini` into `G-Force\gpigmcp\`.
-2. Create a token: run `gpigmcp.exe --new-token` there, as your normal Windows user. Copy the token it prints.
-3. In the game, open Settings and turn on **MCP server (AI assistant link)** and
+1. Create a token: run `gpigmcp.exe --new-token` in `G-Force\gpigmcp\`, as your normal Windows user. Copy the token
+   it prints.
+2. In the game, open Settings and turn on **MCP server (AI assistant link)** and
    **MCP: start the bridge with the server**, then Save. You can also start `gpigmcp.exe` yourself instead.
-4. Add the server to your agent. URL: `http://127.0.0.1:8765/mcp`. Header: `Authorization: Bearer <token>`.
+3. Add the server to your agent. URL: `http://127.0.0.1:8765/mcp`. Header: `Authorization: Bearer <token>`.
 
 Claude Code:
 
