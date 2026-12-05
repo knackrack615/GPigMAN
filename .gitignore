@@ -13,3 +13,7 @@ out/
 /tools/probe/
 /tools/*.ps1
 /.claude/
+
+# CI packaging output (tools/ci/package.ps1)
+/GPigMAN-*.zip
+/SHA256SUMS

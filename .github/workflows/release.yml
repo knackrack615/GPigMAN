@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# GPigMAN, Copyright (C) 2026 Knackrack615 (https://github.com/knackrack615)
+# Licensed under the GNU AGPL v3 or later, with an author-attribution term: see LICENSE and NOTICE.
+# Pushing a tag vX.Y builds and checks everything, zips out\ into GPigMAN-X.Y.zip and creates a DRAFT GitHub release
+# with the zip and SHA256SUMS attached. Publish the draft on GitHub after a look. The tag must match GPIG_VERSION in
+# tools/d3d9proxy/gpig_internal.h ("vX.Y (d3d9 proxy ...)"). No third-party actions: plain git and the preinstalled gh.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - name: Check out
+        shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:TOKEN"))
+          Write-Output "::add-mask::$auth"
+          git init -q .
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --depth 1 origin $env:GITHUB_SHA
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Match the tag to GPIG_VERSION
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.Substring(1)
+          $h = Get-Content tools/d3d9proxy/gpig_internal.h -Raw
+          if ($h -notmatch ('#define GPIG_VERSION "v' + [regex]::Escape($v) + '[ "]')) {
+            throw "tag $env:GITHUB_REF_NAME does not match GPIG_VERSION in tools/d3d9proxy/gpig_internal.h"
+          }
+          "VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      - name: Check
+        shell: pwsh
+        run: ./tools/ci/check.ps1
+
+      - name: Package
+        shell: pwsh
+        run: ./tools/ci/package.ps1 -Version $env:VERSION
+
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME "GPigMAN-$env:VERSION.zip" SHA256SUMS `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "GPigMAN $env:VERSION" --generate-notes
