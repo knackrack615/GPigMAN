@@ -7,7 +7,7 @@
 #include <d3d9.h>
 
 #define GPIG_NAME "GPigMAN"            // display name: rename the utility here only
-#define GPIG_VERSION "v1.7 (d3d9 proxy v9.5)"
+#define GPIG_VERSION "v1.8 (d3d9 proxy v9.6)"
 #define GPIG_PICKER_V15 1 // gpig_rpc.cpp: build against the unified picker (v9.3c+)
 
 struct GPigConfig {
