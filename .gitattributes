@@ -1,0 +1,2 @@
+# Vendored third-party files are kept byte-identical (CI compares their SHA-256): no line-ending conversion.
+tools/d3d9proxy/openxr/*.h -text

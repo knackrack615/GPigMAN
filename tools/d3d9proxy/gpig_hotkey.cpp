@@ -21,6 +21,15 @@
 //     GPPlayerHotkeyNoclip). NoclipUpKey / NoclipDownKey / NoclipBoostKey are HELD keys (GPHotkeyIsHeld): same names,
 //     ini format and Rebind, but never matched, swallowed or hidden (gpig_player.cpp polls GetAsyncKeyState while noclip
 //     is on), no modifiers, and a modifier key alone is a valid held key (Left Ctrl, Right Shift ...).
+//   * [Player] MissileKey (GPHK_MISSILE, unbound by default) is a hotkey whose press raises nothing: its key is swallowed
+//     and hidden from the game like the others while it is held, and gpig_missile.cpp polls it in the TICK (hold = lock
+//     on, release = fire) through GPHotkeyMissileHeld: down only while a press of the key matched the missile slot, so
+//     a hotkey with modifiers on the same key (Ctrl+Insert next to Insert) does not fire missiles. No modifiers; besides
+//     keyboard keys it takes Mouse 4 / Mouse 5 (VK 0x05 / 0x06, Rebind through GPHotkey_OnMouseMsg), which are polled
+//     only (button state) and reach the game unchanged.
+//   * [VR] FoursKey (GPHK_VR_FOURS, unbound by default): first-person Darwin's all-fours key, with the missile key's rules
+//     (raises nothing, swallowed and hidden while held, no modifiers, Mouse 4 / Mouse 5 allowed); gpig_vr_fp.cpp polls it
+//     in the TICK through GPHotkeyFoursHeld (toggle or hold).
 #include "gpig_internal.h"
 #include "gpig_imgui.h"
 #include <stdio.h>
@@ -34,6 +43,7 @@ volatile LONG g_gpTextInput = 0; // menu open and an ImGui text field has the ke
 static volatile LONG g_grabReq = 0;  // WndProc -> Present: run the grab
 static volatile LONG g_noclipReq = 0; // v1.4: WndProc -> Present: NoclipKey pressed
 static volatile LONG g_pinEvent = 0; // WndProc/UI -> Present: 1 pinned, 2 unpinned (toast)
+static int g_vrFoursKey = 0;         // [VR] FoursKey (GPHK_VR_FOURS), same code format; read by the WndProc and the TICK
 
 // ============================================================================================
 // Codes and names. code = vk | GPHK_CTRL | GPHK_SHIFT | GPHK_ALT; 0 = no key.
@@ -44,6 +54,8 @@ int GPHotkeyDefault(int which) {
     case GPHK_PIN: return GPHK_CTRL | 0x2D;    // Ctrl+Insert (user-approved 2026-11-09)
     case GPHK_GRAB: return 0x24;               // Home (user-approved 2026-11-09)
     case GPHK_NOCLIP: return 0;                // v1.4: unbound
+    case GPHK_MISSILE: return 0;               // unbound
+    case GPHK_VR_FOURS: return 0;              // unbound
     case GPHK_NC_UP: return 0x20;              // Space
     case GPHK_NC_DOWN: return 0xA2;            // Left Ctrl
     case GPHK_NC_BOOST: return 0xA0;           // Left Shift
@@ -59,6 +71,8 @@ static int* Slot(int which) {
     case GPHK_PIN: return &g_gp.pinKey;
     case GPHK_GRAB: return &g_gp.grabKey;
     case GPHK_NOCLIP: return &g_gp.noclipKey;
+    case GPHK_MISSILE: return &g_gp.missileKey;
+    case GPHK_VR_FOURS: return &g_vrFoursKey;
     case GPHK_NC_UP: return &g_gp.ncUpKey;
     case GPHK_NC_DOWN: return &g_gp.ncDownKey;
     case GPHK_NC_BOOST: return &g_gp.ncBoostKey;
@@ -77,6 +91,8 @@ const char* GPHotkeyLabel(int which) {
     case GPHK_PIN: return "Pin";
     case GPHK_GRAB: return "Grab";
     case GPHK_NOCLIP: return "Noclip";
+    case GPHK_MISSILE: return "Missiles";
+    case GPHK_VR_FOURS: return "All fours";
     case GPHK_NC_UP: return "Noclip up";
     case GPHK_NC_DOWN: return "Noclip down";
     case GPHK_NC_BOOST: return "Noclip faster";
@@ -86,6 +102,7 @@ const char* GPHotkeyLabel(int which) {
 
 struct KeyNm { int vk; const char* name; };
 static const KeyNm kNames[] = {
+    {0x05, "Mouse 4"}, {0x06, "Mouse 5"}, // the missile / all-fours keys only (ReservedPolled); Reserved() refuses them for the others
     {0x08, "Backspace"}, {0x09, "Tab"}, {0x0C, "Clear"}, {0x0D, "Enter"}, {0x10, "Shift"}, {0x11, "Ctrl"}, {0x12, "Alt"},
     {0x13, "Pause"}, {0x14, "Caps Lock"}, {0x1B, "Esc"}, {0x20, "Space"}, {0x21, "Page Up"}, {0x22, "Page Down"},
     {0x23, "End"}, {0x24, "Home"}, {0x25, "Left"}, {0x26, "Up"}, {0x27, "Right"}, {0x28, "Down"}, {0x2C, "Print Screen"},
@@ -103,6 +120,7 @@ static const KeyNm kAliases[] = { // accepted when reading the ini only
     {0x0D, "Return"}, {0x1B, "Escape"}, {0x13, "Break"}, {0x91, "ScrollLock"}, {0x2C, "PrintScreen"}, {0xC0, "Grave"},
     {0xA0, "LShift"}, {0xA1, "RShift"}, {0xA2, "LCtrl"}, {0xA3, "RCtrl"}, {0xA2, "LControl"}, {0xA3, "RControl"},
     {0xA4, "LAlt"}, {0xA5, "RAlt"},
+    {0x05, "Mouse4"}, {0x06, "Mouse5"}, {0x05, "XButton1"}, {0x06, "XButton2"},
 };
 
 // Canonical name of a virtual key (ini, logs), NULL if it has none. Pure: no user32 calls (used from DllMain).
@@ -271,7 +289,27 @@ static const char* ReservedHeld(int code) {
     return NULL;
 }
 
-static const char* ReservedFor(int which, int code) { return GPHotkeyIsHeld(which) ? ReservedHeld(code) : Reserved(code); }
+// The missile key and the all-fours key (both polled in the TICK): one key without modifiers; a keyboard key, or Mouse 4 /
+// Mouse 5.
+static const char* ReservedPolled(int which, int code) {
+    const bool msl = which == GPHK_MISSILE;
+    const int vk = code & GPHK_VKMASK;
+    if (code & ~GPHK_VKMASK)
+        return msl ? "the missile key takes no Ctrl/Shift/Alt (it is held while aiming)" : "the all-fours key takes no Ctrl/Shift/Alt";
+    if (vk == 0x05 || vk == 0x06) return NULL; // Mouse 4 / Mouse 5
+    if (vk < 0x08 || vk > 0xFE) return "not a keyboard key (Mouse 4 / Mouse 5 are allowed)";
+    if (IsModVk(vk))
+        return msl ? "Ctrl, Shift and Alt cannot be the missile key (the game binds Left Ctrl and Left Shift)"
+                   : "Ctrl, Shift and Alt cannot be the all-fours key (the game binds Left Ctrl and Left Shift)";
+    if (vk == 0x1B) return "Esc is reserved (cancels rebinding; the game uses it)";
+    if (vk == 0x5B || vk == 0x5C) return "the Windows key is reserved";
+    return NULL;
+}
+
+static const char* ReservedFor(int which, int code) {
+    if (which == GPHK_MISSILE || which == GPHK_VR_FOURS) return ReservedPolled(which, code);
+    return GPHotkeyIsHeld(which) ? ReservedHeld(code) : Reserved(code);
+}
 
 static char g_setWhy[GPHK_COUNT][96]; // main thread (Settings tab)
 
@@ -296,13 +334,16 @@ const char* GPHotkeySet(int which, int code) {
     return NULL;
 }
 
-// GPig_EarlyInit (DllMain): [Overlay] ToggleKey / PinKey / GrabKey, v1.4 [Player] NoclipKey / NoclipUpKey / NoclipDownKey /
-// NoclipBoostKey. Missing or empty = default; v9.1 "0x2D" still reads. A key already taken by an earlier slot (menu, then
-// pin, ...) makes the later one fall back to its default, else None.
+// GPig_EarlyInit (DllMain): [Overlay] ToggleKey / PinKey / GrabKey, [Player] NoclipKey / NoclipUpKey / NoclipDownKey /
+// NoclipBoostKey (v1.4) and MissileKey, [VR] FoursKey, plus [Player] MissileLockAny (the missile key's lock filter).
+// Missing or empty = default; the v9.1 form "0x2D" reads as well. A key already taken by an earlier slot (menu, then pin,
+// ...) makes the later one fall back to its default, else None.
 void GPHotkeyLoadIni(const wchar_t* ini) {
-    static const wchar_t* const kSect[GPHK_COUNT] = {L"Overlay", L"Overlay", L"Overlay", L"Player", L"Player", L"Player", L"Player"};
-    static const wchar_t* const kKey[GPHK_COUNT] = {L"ToggleKey", L"PinKey", L"GrabKey", L"NoclipKey", L"NoclipUpKey", L"NoclipDownKey",
-                                                    L"NoclipBoostKey"};
+    static const wchar_t* const kSect[GPHK_COUNT] = {L"Overlay", L"Overlay", L"Overlay", L"Player", L"Player", L"VR",
+                                                     L"Player", L"Player", L"Player"};
+    static const wchar_t* const kKey[GPHK_COUNT] = {L"ToggleKey", L"PinKey", L"GrabKey", L"NoclipKey", L"MissileKey", L"FoursKey",
+                                                    L"NoclipUpKey", L"NoclipDownKey", L"NoclipBoostKey"};
+    g_gp.missileLockAny = GetPrivateProfileIntW(L"Player", L"MissileLockAny", 0, ini) != 0;
     for (int w = 0; w < GPHK_COUNT; w++) {
         int code = GPHotkeyDefault(w);
         wchar_t tmp[64];
@@ -381,6 +422,8 @@ static volatile BYTE g_supDik[256]; // DI keyboard byte hidden while down: 1 hel
 static volatile BYTE g_supVk[256];  // GetAsyncKeyState answers 0 while held
 static volatile BYTE g_vkDik[256];
 static volatile LONG g_supUsed = 0;
+static volatile LONG g_missileVk = 0; // the VK of a press matched to GPHK_MISSILE until its key-up (0 = none)
+static volatile LONG g_foursVk = 0;   // the same for GPHK_VR_FOURS
 
 static int DikOf(int vk, LPARAM l) {
     if (vk == VK_PAUSE) return 0xC5;   // DIK_PAUSE (table 0x90E200 entry HID 0x48); lParam carries 0x45
@@ -423,6 +466,20 @@ void GPHotkey_ReleaseAll() {
         g_supVk[i] = 0;
         if (g_supDik[i]) g_supDik[i] = 2;
     }
+    InterlockedExchange(&g_missileVk, 0);
+    InterlockedExchange(&g_foursVk, 0);
+}
+
+// The missile key is down and the WndProc matched its press to GPHK_MISSILE (not to a hotkey with modifiers on that key).
+bool GPHotkeyMissileHeld() {
+    const LONG v = g_missileVk;
+    return v != 0 && v == (g_gp.missileKey & GPHK_VKMASK);
+}
+
+// The all-fours key is down and the WndProc matched its press to GPHK_VR_FOURS.
+bool GPHotkeyFoursHeld() {
+    const LONG v = g_foursVk;
+    return v != 0 && v == (g_vrFoursKey & GPHK_VKMASK);
 }
 
 static int Bits(int mods) { return ((mods & GPHK_CTRL) ? 1 : 0) + ((mods & GPHK_SHIFT) ? 1 : 0) + ((mods & GPHK_ALT) ? 1 : 0); }
@@ -460,6 +517,8 @@ bool GPHotkey_OnMsg(UINT m, WPARAM w, LPARAM l) {
     // v9.2 review: release bookkeeping first, also during a Rebind capture and after an overlay fault (GP_WndProc calls
     // this even then), so a held hotkey's key never stays hidden from the game's DI state / GetAsyncKeyState.
     if (up) {
+        if (g_missileVk == vk) InterlockedExchange(&g_missileVk, 0);
+        if (g_foursVk == vk) InterlockedExchange(&g_foursVk, 0);
         const BYTE hs = g_held[vk];
         if (hs == HELD_NONE) return false; // other releases reach ImGui and the game (no stuck keys)
         g_held[vk] = HELD_NONE;
@@ -478,6 +537,7 @@ bool GPHotkey_OnMsg(UINT m, WPARAM w, LPARAM l) {
                 return true;
             }
             int cap = vk | ModsNow();
+            if ((int)g_capWhich == GPHK_MISSILE || (int)g_capWhich == GPHK_VR_FOURS) cap = vk; // no modifiers on these keys
             if (heldSlot) { // left/right from the scan code / extended bit; no modifier bits on a held key
                 const bool ext = (l & 0x01000000) != 0;
                 cap = vk == VK_SHIFT ? (((l >> 16) & 0xFF) == 0x36 ? VK_RSHIFT : VK_LSHIFT)
@@ -504,10 +564,30 @@ bool GPHotkey_OnMsg(UINT m, WPARAM w, LPARAM l) {
         GPPinSet(g_gpOpen ? true : !g_gpPinned); // menu open: pin and close it; else toggle pinned
     } else if (which == GPHK_NOCLIP) {
         InterlockedExchange(&g_noclipReq, 1); // v1.4: gates, toast and the request run in the Present hook
+    } else if (which == GPHK_MISSILE) {
+        InterlockedExchange(&g_missileVk, vk); // no request: gpig_missile.cpp polls the key in the TICK (GPHotkeyMissileHeld)
+    } else if (which == GPHK_VR_FOURS) {
+        InterlockedExchange(&g_foursVk, vk); // no request: gpig_vr_fp.cpp polls the key in the TICK (GPHotkeyFoursHeld)
     } else {
         InterlockedExchange(&g_grabReq, 1);
     }
     return !sys;
+}
+
+// Rebind of the missile key or the all-fours key with a mouse side button: WM_XBUTTONDOWN (HIWORD(wParam) 1 = Mouse 4,
+// 2 = Mouse 5) during its capture becomes VK 0x05 / 0x06 and is consumed. Every other X button message goes on (the game
+// maps them itself).
+bool GPHotkey_OnMouseMsg(UINT m, WPARAM w, LPARAM l) {
+    (void)l;
+    if (m != WM_XBUTTONDOWN && m != WM_XBUTTONDBLCLK) return false;
+    if (g_gpFault || !g_gpOpen || g_capState != GPCAP_WAIT || (g_capWhich != GPHK_MISSILE && g_capWhich != GPHK_VR_FOURS))
+        return false;
+    const int b = (int)HIWORD(w);
+    const int vk = b == 1 ? 0x05 : b == 2 ? 0x06 : 0;
+    if (!vk) return false;
+    InterlockedExchange(&g_capCode, vk);
+    InterlockedExchange(&g_capState, GPCAP_DONE);
+    return true;
 }
 
 // ============================================================================================
@@ -529,15 +609,20 @@ void GPToast(int kind, const char* fmt, ...) {
     g_toastOn = true;
 }
 
-bool GPToastActive() {
+static bool ToastOn() {
     if (g_toastOn && GetTickCount() - g_toastT0 >= kToastMs) g_toastOn = false;
     return g_toastOn && !g_gpFault;
 }
 
+// The missile HUD (gpig_missile.cpp) rides on the toast's closed-menu frame: GPToastActive also answers for it, and
+// GPToastDraw draws it first (both background draw list).
+bool GPToastActive() { return ToastOn() || GPMissileWantsFrame(); }
+
 void GPToastDraw(float bbW, float bbH) {
-    if (!GPToastActive()) return;
+    GPMissileDraw(bbW, bbH);
+    if (!ToastOn()) return;
     const DWORD age = GetTickCount() - g_toastT0;
-    if (age >= kToastMs) return; // the tick moved past the end since GPToastActive (kToastMs - age would wrap)
+    if (age >= kToastMs) return; // the tick moved past the end since ToastOn (kToastMs - age would wrap)
     const float a = age + 400 > kToastMs ? (float)(kToastMs - age) / 400.0f : 1.0f; // fade over the last 0.4 s
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const float W = bbW > 0.0f ? bbW : ds.x, H = bbH > 0.0f ? bbH : ds.y;

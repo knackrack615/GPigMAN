@@ -24,7 +24,8 @@ mkdir out\GPigMAN-licenses
 copy /y LICENSE out\GPigMAN-licenses\LICENSE.txt >nul
 copy /y NOTICE out\GPigMAN-licenses\NOTICE.txt >nul
 copy /y tools\d3d9proxy\imgui\LICENSE.txt out\GPigMAN-licenses\imgui-LICENSE.txt >nul
-if not exist out\GPigMAN-licenses\imgui-LICENSE.txt (echo Copying the output failed. & exit /b 1)
+copy /y tools\d3d9proxy\openxr\LICENSE.txt out\GPigMAN-licenses\openxr-LICENSE.txt >nul
+if not exist out\GPigMAN-licenses\openxr-LICENSE.txt (echo Copying the output failed. & exit /b 1)
 echo.
 echo Done. Copy everything in out\ into the G-Force folder, next to GForce.exe.
 endlocal

@@ -6,7 +6,8 @@
 //     DirectInput8Create (0x614067): DirectInput8Create -> IDirectInput8::CreateDevice ->
 //     device GetDeviceState/GetDeviceData (data zeroed while blocked), XInputGetState (Gamepad zeroed),
 //     GetAsyncKeyState (0 while blocked), GetCursorPos (frozen while blocked), SetCursor/ShowCursor
-//     (game calls ignored while the overlay is open; ImGui draws its own cursor).
+//     (game calls ignored while the overlay is open; ImGui draws its own cursor), ClipCursor (NULL instead of the game's
+//     rectangle while VR is on and another window is in front: gpig_vr_loop.cpp VrWndClipFree).
 //   * WndProc subclass of the device window: hotkeys (menu / pin / grab, gpig_hotkey.cpp), ImGui message feed, swallow
 //     input messages while blocked (button/key releases are still forwarded so the game never sees a stuck button).
 //   * v9.2: with the menu closed or pinned nothing is blocked; only a held hotkey's own key is hidden from the game
@@ -14,6 +15,7 @@
 //   * v9.3b: the XInput hook keeps each pad's raw wButtons (before any blocking) for the noclip up/down/boost buttons.
 // Only the game's own import slots are patched; ImGui and the proxy call user32 through their own IAT.
 #include "gpig_internal.h"
+#include "gpig_vr.h"
 #include <string.h>
 
 HWND g_gpWnd = NULL;
@@ -31,6 +33,7 @@ typedef SHORT(WINAPI* GetAsyncKeyState_t)(int);
 typedef BOOL(WINAPI* GetCursorPos_t)(LPPOINT);
 typedef HCURSOR(WINAPI* SetCursor_t)(HCURSOR);
 typedef int(WINAPI* ShowCursor_t)(BOOL);
+typedef BOOL(WINAPI* ClipCursor_t)(const RECT*);
 
 static DI8Create_t o_DI8Create;
 static DICreateDevice_t o_DICreateDevice;
@@ -39,6 +42,7 @@ static GetAsyncKeyState_t o_GetAsyncKeyState;
 static GetCursorPos_t o_GetCursorPos;
 static SetCursor_t o_SetCursor;
 static ShowCursor_t o_ShowCursor;
+static ClipCursor_t o_ClipCursor;
 
 // Device vtables may differ per device class: keep the originals per vtable.
 struct DevVt { void** vt; DIGetState_t gs; DIGetData_t gd; };
@@ -146,6 +150,13 @@ static int WINAPI Hook_ShowCursor(BOOL show) {
     return o_ShowCursor(show);
 }
 
+// The game confines the cursor to its client area on every tick (0x654F27); with VR on it keeps ticking while another
+// window is in front, and the cursor goes free then
+static BOOL WINAPI Hook_ClipCursor(const RECT* r) {
+    if (r && VrWndClipFree()) return o_ClipCursor(NULL);
+    return o_ClipCursor(r);
+}
+
 // Verify that `slot` is GForce.exe's import slot for dll!name (or ordinal) via the import directory,
 // then swap it. Returns false (and patches nothing) if the slot does not match.
 static bool PatchImport(DWORD slot, const char* dll, const char* name, WORD ordinal, void* hook, void** orig) {
@@ -198,11 +209,21 @@ void GPInput_InstallIAT() {
     GP_IAT(0x006F21D0, "USER32.dll", "GetCursorPos", 0, Hook_GetCursorPos, o_GetCursorPos, "GetCursorPos")
     GP_IAT(0x006F2240, "USER32.dll", "SetCursor", 0, Hook_SetCursor, o_SetCursor, "SetCursor")
     GP_IAT(0x006F21D8, "USER32.dll", "ShowCursor", 0, Hook_ShowCursor, o_ShowCursor, "ShowCursor")
+    GP_IAT(0x006F2258, "USER32.dll", "ClipCursor", 0, Hook_ClipCursor, o_ClipCursor, "ClipCursor")
 #undef GP_IAT
-    GPLog("input: %d/6 IAT hooks installed: %s", ok, s);
+    GPLog("input: %d/7 IAT hooks installed: %s", ok, s);
 }
 
 const char* GPInput_Status() { return g_inputStatus; }
+
+const char* GPInput_VrHooksWhy() {
+    if (!g_gpWnd || !g_origWndProc)
+        return "VR needs the GPigMAN window hook (focus filter, session end at game exit): [Overlay] Enabled=1 with its "
+               "signatures matching";
+    if (!o_ClipCursor)
+        return "VR needs the GPigMAN hook of the game's ClipCursor import (see the \"input: ... IAT hooks\" log line)";
+    return NULL;
+}
 
 void GPInput_SetOpen(bool open) {
     if (open) {
@@ -237,12 +258,15 @@ static LRESULT CALLBACK GP_WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     // hotkey (as the v9 toggle key did); WM_SYSKEYDOWN/UP go on to the game. Also called after an overlay fault: it then
     // only finishes the key-up bookkeeping of held hotkeys (no hidden key stays stuck) and lets every press through.
     if (GPHotkey_OnMsg(m, w, l)) return 0;
+    if (GPHotkey_OnMouseMsg(m, w, l)) return TRUE; // Rebind of the missile key: Mouse 4 / Mouse 5 (WM_XBUTTONDOWN wants TRUE)
     if (m == WM_KILLFOCUS || (m == WM_ACTIVATEAPP && !w)) GPHotkey_ReleaseAll(); // key-ups may never arrive
     if (g_gpOpen && !g_gpFault) {
         GPOverlay_OnMsg(h, m, w, l);
         if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) return TRUE;
         if (g_gpBlock && IsSwallowedWhileBlocked(m)) return m == WM_XBUTTONDOWN || m == WM_XBUTTONDBLCLK ? TRUE : 0;
     }
+    // VR on: the game stays active (gpig_vr_loop.cpp F4); the overlay feed above gets the focus loss too (ImGui key state)
+    if (VrWndFilter(h, m, w, l)) return DefWindowProcA(h, m, w, l);
     return CallWindowProcA(g_origWndProc, h, m, w, l);
 }
 

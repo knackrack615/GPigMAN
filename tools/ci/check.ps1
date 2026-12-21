@@ -2,7 +2,7 @@
 # GPigMAN, Copyright (C) 2026 Knackrack615 (https://github.com/knackrack615)
 # Licensed under the GNU AGPL v3 or later, with an author-attribution term: see LICENSE and NOTICE.
 # Post-build checks (CI and local): run after build.cmd. Exit code 0 = everything passed.
-#  1. out\ has the release layout.
+#  1. out\ has the release layout; the vendored OpenXR headers match their reviewed SHA-256 (openxr\sha256.tsv).
 #  2. d3d9.dll exports Direct3DCreate9 and imports only USER32 + KERNEL32 (anything else is loaded at run time).
 #  3. The MCP bridge answers an MCP handshake on 127.0.0.1, running against its built-in fake game (--selftest):
 #     initialize, notifications/initialized, tools/list, and a wrong token gets 401. Uses a throwaway token and its own
@@ -20,10 +20,21 @@ $out = Join-Path $Root 'out'
 
 # 1. layout
 foreach ($f in 'd3d9.dll', 'gforce_fix.ini', 'gpigmcp\gpigmcp.exe', 'gpigmcp\gpigmcp.exe.config', 'gpigmcp\gpigmcp.ini',
-               'GPigMAN-licenses\LICENSE.txt', 'GPigMAN-licenses\NOTICE.txt', 'GPigMAN-licenses\imgui-LICENSE.txt') {
+               'GPigMAN-licenses\LICENSE.txt', 'GPigMAN-licenses\NOTICE.txt', 'GPigMAN-licenses\imgui-LICENSE.txt',
+               'GPigMAN-licenses\openxr-LICENSE.txt') {
     if (-not (Test-Path (Join-Path $out $f))) { throw "missing out\$f (run build.cmd first)" }
 }
 Write-Host "layout: ok"
+
+# 1b. vendored OpenXR headers are byte-identical to the reviewed release (tools/d3d9proxy/openxr/sha256.tsv)
+$xr = Join-Path $Root 'tools\d3d9proxy\openxr'
+foreach ($line in Get-Content (Join-Path $xr 'sha256.tsv')) {
+    if (-not $line.Trim()) { continue }
+    $name, $want = $line -split "`t"
+    $got = (Get-FileHash -Algorithm SHA256 (Join-Path $xr $name)).Hash.ToLowerInvariant()
+    if ($got -ne $want) { throw "openxr\${name}: SHA-256 $got, expected $want" }
+}
+Write-Host "openxr headers: ok"
 
 # 2. d3d9.dll exports / imports
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

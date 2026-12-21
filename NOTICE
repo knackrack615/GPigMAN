@@ -25,3 +25,6 @@ Third-party code
 
 tools/d3d9proxy/imgui: Dear ImGui v1.93.0, Copyright (c) 2014-2026 Omar Cornut, MIT License
 (tools/d3d9proxy/imgui/LICENSE.txt).
+
+tools/d3d9proxy/openxr: OpenXR SDK headers release-1.1.65, Copyright 2017-2026 The Khronos Group Inc., used under
+the MIT License (dual-licensed Apache-2.0 OR MIT; tools/d3d9proxy/openxr/LICENSE.txt).

@@ -252,20 +252,23 @@ static const char* CamModeName(DWORD id) {
 }
 static bool CamModeOk(DWORD id) { return id == 0x44110002 || id == 0x4411000C || id == 0x4411000E || id == 0x44110010; }
 
-enum { G_JUMP = 0, G_JUMP_FLYING, G_NOCLIP };
-// NULL = allowed. buf: room for the camera-mode text.
+enum { G_JUMP = 0, G_JUMP_FLYING, G_NOCLIP, G_MISSILE };
+// NULL = allowed. buf: room for the camera-mode text. G_MISSILE (missiles on foot) stops after the HP test plus the control
+// lock count: the RDV paint it replicates has no attach / grounded / physics-flag / camera-mode test.
 static const char* GateWhy(const PCtx& c, int g, char* buf, size_t cap) {
     if (c.flow != 3) return "only while playing (game flow 3)";
+    if (const char* r = GPRdvBlockWhy()) return r; // Drive RDV request / attach / leave in progress (gpig_rdv.cpp)
     if (!c.gfmIdle) return "a level change, teleport, cutscene or movie is pending";
     if (!c.wnd || !c.item) return "no controlled character";
     if (c.hVt == VT_FLY_H) return "playing as Mooch: Darwin only";
     if (c.hVt != VT_GPIG_H) return "the controlled character is not Darwin";
     if (!c.physOk) return "player physics (item+0x148) not found";
-    if (c.attached) return "attached to something (carried or riding)";
+    if (c.attached && g != G_MISSILE) return "attached to something (carried or riding)";
     if (!c.tasks) return "player motor tasks not found";
     if (c.rdv) return "inside an RDV";
     if (c.death) return "dying";
     if (!(c.hp > 0.0f)) return "dead";
+    if (g == G_MISSILE) return c.lockCount ? "the game holds the player controls (cutscene or script)" : NULL;
     if (g != G_JUMP_FLYING) {
         if (c.physBits & 3) return "busy: scanner, melee, wheel, climb, stairs or ledge (physics flags 0x3 set)";
         if (!(c.physLatch & 1)) return "in the air: land first (a jump from the air keeps the fall height: 30 m kills)";
@@ -1480,6 +1483,8 @@ static int ProcessNoclipReqBody(int req, const char** text) { // PO_*; *text = t
 }
 
 static void TickBody() {
+    GPRdvTick(); // Drive RDV first: a noclip / jump request of the same tick then sees its task (own SEH frame)
+    GPMissileTick(); // missiles on foot, after Drive RDV: an RDV task of this tick drops its session (own SEH frame)
     PCtx c;
     if (ReadCtxSEH(&c) == 1) { WatchTick(c); SecWatchTick(c); } // count ticks after an apply (not the apply tick itself)
     NoclipTick();
@@ -1600,6 +1605,8 @@ void GPPlayerFrame() {
         if (g_ncF9 >= 60) GPLog("noclip: flow 9 ended after %d frames", g_ncF9);
         g_ncF9 = 0;
     }
+    GPRdvFrame(); // Drive RDV: level change -> session forgotten, waiting request dropped
+    GPMissileFrame(); // missiles on foot: level change -> session and MCP hold dropped
 }
 
 void GPPlayerDetach() { // DllMain DLL_PROCESS_DETACH: no logging, memory writes only
@@ -1773,6 +1780,8 @@ void GPPlayerDrawSection() { // Player tab (v1.5: Jump to / Undo jump live in th
                        u, d, b);
     ImGui::TextColored(kWarnC, "Flying through trigger volumes still fires them (checkpoints, cutscenes, ambushes, doors).");
     if (g_nmsg[0]) ImGui::TextColored(KindColor(g_nmsgKind), "%s", g_nmsg);
+    GPRdvDrawSection(); // Drive RDV (gpig_rdv.cpp)
+    GPMissileDrawSection(); // missiles on foot (gpig_missile.cpp)
 }
 
 // ============================================================================================
@@ -2029,6 +2038,48 @@ const char* GPPlayerNoclipRequest(int want) {
     g_ncReqTick = GetTickCount();
     g_ncReqRpc = GPRpcEnqueueId();
     return NULL;
+}
+
+// Drive RDV (gpig_rdv.cpp) attach gate: the Jump-to gates plus the noclip control-lock check, noclip off, no jump / warp /
+// noclip request waiting, and missiles on foot not painting or firing (the RDV paint would take the launcher).
+const char* GPPlayerRdvGate(char* buf, size_t cap) {
+    if (g_nc.state != NC_OFF) return "noclip is on: leave noclip first";
+    if (const char* w = GPMissileBlockWhy()) return w;
+    if (g_ncReq) return "a noclip request is waiting for the next game tick";
+    if (g_jr.kind || g_sr.on) return "a jump or section warp is waiting for the next game tick";
+    PCtx c;
+    const int rc = ReadCtxSEH(&c);
+    if (rc != 1) return rc < 0 ? "player unreadable" : "no controlled character";
+    const char* why = GateWhy(c, G_JUMP, buf, cap);
+    if (why && why[0]) return why;
+    if (c.lockCount) return "the game holds the player controls (cutscene or script)"; // = the G_NOCLIP lock gate
+    return NULL;
+}
+
+// Leave the game's own RDV (gpig_rdv.cpp): flow 3, nothing pending in the game flow manager, no control lock, no jump /
+// warp / noclip request waiting (the Jump-to gates refuse inside an RDV, so they do not apply).
+const char* GPPlayerRdvLeaveGate() {
+    if (g_ncReq) return "a noclip request is waiting for the next game tick";
+    if (g_jr.kind || g_sr.on) return "a jump or section warp is waiting for the next game tick";
+    PCtx c;
+    const int rc = ReadCtxSEH(&c);
+    if (rc != 1) return rc < 0 ? "player unreadable" : "no controlled character";
+    if (c.flow != 3) return "only while playing (game flow 3)";
+    if (!c.gfmIdle) return "a level change, teleport, cutscene or movie is pending";
+    if (c.lockCount) return "the game holds the player controls (cutscene or script)";
+    return NULL;
+}
+
+// Missiles on foot (gpig_missile.cpp): GateWhy G_MISSILE plus noclip off and no jump / warp / noclip request waiting.
+const char* GPPlayerMissileGate(char* buf, size_t cap) {
+    if (g_nc.state != NC_OFF) return "noclip is on: leave noclip first";
+    if (g_ncReq) return "a noclip request is waiting for the next game tick";
+    if (g_jr.kind || g_sr.on) return "a jump or section warp is waiting for the next game tick";
+    PCtx c;
+    const int rc = ReadCtxSEH(&c);
+    if (rc != 1) return rc < 0 ? "player unreadable" : "no controlled character";
+    const char* why = GateWhy(c, G_MISSILE, buf, cap);
+    return why && why[0] ? why : NULL;
 }
 
 void GPPlayerApiGet(GPPlayerApiState* out) {

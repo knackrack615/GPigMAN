@@ -10,6 +10,9 @@ void Log(const char* fmt, ...);                 // proxy log (opens/closes the f
 void LogWriteRaw(const char* text, DWORD len);  // append pre-formatted text to gforce_fix.log
 const wchar_t* ProxyIniPath();
 bool Readable(const void* p, SIZE_T size);
+bool ReadableFast(const void* p, SIZE_T size); // Readable with a per-frame region cache (device thread only)
+void ReadableFastFrame();                       // device thread, each Present: empties the cache
+void ReadableFastDrop();                        // after an exception in a guarded read
 bool BytesAt(DWORD addr, const char* hex);
 bool IsKnownBuild();
 int GameFlowId();
@@ -161,12 +164,17 @@ const char* ProxyApplyCamDistMask(DWORD mask); // v9.2: forbidden bits are remov
 // Moves the live multiplier toward the target by exp(5.72 * min(dt, 1/60)) per update (dt = [0x90C29C]), only
 // while game flow == 3. Without the overlay this is never called and the target is applied directly.
 void ProxyCamDistFrame();
+// VR first person (gpig_vr_fp.cpp, main thread): on = both caves use m (0.02 .. 1.0) with the VR mask (the gameplay camera
+// modes 02 09 0A 0B 0C 0D 0E 10 11 12 16 18; not Mooch's Fly mode 07, not mode 04), installing them if needed, with no
+// ramp; off = the user's mask and CamDistScale back at once (first person blinks over the cut). [Display] CamDistScale / [Debug] CamDistModeMask changes while on are stored and apply after it. NULL = done.
+const char* ProxyCamDistVrOverride(float m, bool on);
 struct ProxyCamDist {
     bool installed;     // caves A' (0x51A23C) and B (0x52DC67) both in place
     bool ramp;          // the Present hook drives the ramp (else changes apply directly)
     float target, now;  // target multiplier ([Display] CamDistScale) and the live value the caves use
     DWORD mask;         // effective mode mask
     const char* why;    // last install failure ("" if none)
+    bool vr; float vrM; // ProxyCamDistVrOverride on, its multiplier
 };
 void ProxyCamDistGet(ProxyCamDist* out);
 

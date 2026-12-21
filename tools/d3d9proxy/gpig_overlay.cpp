@@ -15,8 +15,12 @@
 // v9.4 MCP link (gpig_rpc.cpp): Present runs the RPC drain after GPDrainFrame and the frame capture right before the real
 // Present; a connected client keeps closed-menu frames on for the "MCP" badge; frame.capture overlay:false skips one
 // ImGui frame (GPRpcHideOverlay).
+// [VR] (gpig_vr.h): on the Direct3D 9Ex device ImGui draws in back-buffer pixels with the mouse mapped from the client area
+// (VrOverlayMap, the size lock makes them differ) and a UI scale that keeps its size on screen (VrStyleFollowMap), and
+// nothing is drawn once Present reported a hung / removed device.
 #include "gpig_internal.h"
 #include "gpig_rpc.h"
+#include "gpig_vr.h" // [VR] S6 mouse / DisplaySize mapping on the Ex device, dead-device stop, Status tab line
 #include "gpig_imgui.h"
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +46,7 @@ static volatile LONG g_rescaleReq = 0; // v1.1: [Overlay] Scale changed live in 
 static float g_rescaleTo = 0.0f;
 static volatile LONG g_bbDirty = 1;    // v9.2: back-buffer size (highlight projection) re-read after CreateDevice/Reset
 static float g_bbW = 0.0f, g_bbH = 0.0f;
+static float s_styleMap = 1.0f; // [VR] S6: back buffer / client height the style is built with (1 = no mapping)
 
 float GPOverlayScaleNow() { return g_scale; }
 void GPOverlayRequestRescale(float scale) { g_rescaleTo = scale; InterlockedExchange(&g_rescaleReq, 1); }
@@ -55,9 +60,10 @@ static float AutoScale() {
     return sc;
 }
 
-// Between frames only (FrameBody, before NewFrame): rebuild the style from scratch at the new scale.
+// Between frames only (FrameBody, before NewFrame): rebuild the style from scratch at the new scale. The scale is the size
+// on screen; with the [VR] S6 mapping ImGui draws in back-buffer pixels, so it is multiplied by back buffer / client.
 static void ApplyStyleScale(float requested) {
-    const float sc = requested > 0.0f ? requested : AutoScale();
+    const float sc = (requested > 0.0f ? requested : AutoScale()) * s_styleMap;
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle();
     ImGui::StyleColorsDark(&st);
@@ -65,7 +71,9 @@ static void ApplyStyleScale(float requested) {
     st.FontScaleMain = sc;
     st.Colors[ImGuiCol_WindowBg].w = 0.92f;
     g_scale = sc;
-    GPLogNow("overlay: UI scale %.2f (%s)", sc, requested > 0.0f ? "fixed" : "auto");
+    if (s_styleMap != 1.0f)
+        GPLogNow("overlay: UI scale %.2f (%s, x %.3f back buffer / client)", sc, requested > 0.0f ? "fixed" : "auto", s_styleMap);
+    else GPLogNow("overlay: UI scale %.2f (%s)", sc, requested > 0.0f ? "fixed" : "auto");
 }
 
 static void CsInit() {
@@ -277,6 +285,19 @@ static void DrawStatusTab() {
     ImGui::Text("hotkeys: %s", hint);
     ImGui::Text("pinned %d   block input %d   UI scale %.2f", (int)g_gpPinned, g_gp.blockInput, g_scale);
     ImGui::Text("highlight: %s   (back buffer %.0f x %.0f)", GPHighlightStatus(), g_bbW, g_bbH);
+    // [VR] one line; the details and the buttons are in Settings > VR (main thread: g_vr.d3d / g_vr.size / g_vr.stereo are
+    // written here too). A hung / removed device stops the overlay (DrawOverlay), so that state shows in the log and
+    // vr.status only.
+    char vr[64];
+    if (!g_vr.cfg.enabled) strncpy_s(vr, sizeof(vr), "off", _TRUNCATE);
+    else if (!g_vr.d3d.exDevice) strncpy_s(vr, sizeof(vr), "no Ex device, see Settings > VR", _TRUNCATE);
+    else if (g_vr.size.lock) _snprintf_s(vr, sizeof(vr), _TRUNCATE, "Ex device, lock %ux%u, see Settings > VR", g_vr.size.lockW, g_vr.size.lockH);
+    else strncpy_s(vr, sizeof(vr), "Ex device, lock off, see Settings > VR", _TRUNCATE);
+    char st[48] = "";
+    if (g_vr.cfg.enabled && g_vr.stereo.state == VRST_ARMED)
+        _snprintf_s(st, sizeof(st), _TRUNCATE, ", stereo armed (mirror %s)", VrMirrorModeName(g_vr.cfg.mirrorMode));
+    else if (g_vr.cfg.enabled && g_vr.stereo.state == VRST_BLOCKED) strncpy_s(st, sizeof(st), ", stereo blocked", _TRUNCATE);
+    ImGui::Text("VR: %s%s", vr, st);
 }
 
 static void DrawLogTab() {
@@ -357,6 +378,52 @@ static void DrawUI(bool pinned) {
 }
 
 // ============================================================================================
+// [VR] S6: on the Ex device the back buffer can differ from the window's client area (size lock, mirror window), and the
+// windowed Present stretches it into the client. ImGui then draws in back-buffer pixels (DisplaySize = back buffer) and gets its
+// mouse in back-buffer coordinates; the UI scale is multiplied by back buffer / client height (VrStyleFollowMap), so the menu
+// keeps its size on screen. The factor is measured each frame and used by the WndProc feed until the next one; both
+// run under g_imCs. Without the Ex device the factor is 1 and nothing changes.
+// ============================================================================================
+static float s_mapSx = 1.0f, s_mapSy = 1.0f; // back buffer / client, per axis (1 = no mapping)
+
+static bool VrMapActive() { return s_mapSx != 1.0f || s_mapSy != 1.0f; }
+
+static LPARAM VrMapLParam(LPARAM l) {
+    const int x = (int)(short)LOWORD(l), y = (int)(short)HIWORD(l);
+    float fx = x * s_mapSx, fy = y * s_mapSy;
+    if (fx < -32768.0f) fx = -32768.0f;
+    if (fx > 32767.0f) fx = 32767.0f;
+    if (fy < -32768.0f) fy = -32768.0f;
+    if (fy > 32767.0f) fy = 32767.0f;
+    return MAKELPARAM((WORD)(short)fx, (WORD)(short)fy);
+}
+
+// between ImGui_ImplWin32_NewFrame (client DisplaySize, client mouse) and ImGui::NewFrame (the last position event wins)
+static void VrOverlayMap(ImGuiIO& io) {
+    s_mapSx = s_mapSy = 1.0f;
+    if (!VrExDeviceActive() || g_bbW <= 0.0f || g_bbH <= 0.0f) return;
+    RECT rc = {0, 0, 0, 0};
+    if (!GetClientRect(g_gpWnd, &rc) || rc.right - rc.left <= 0 || rc.bottom - rc.top <= 0) return;
+    const float cw = (float)(rc.right - rc.left), ch = (float)(rc.bottom - rc.top);
+    if (cw == g_bbW && ch == g_bbH) return;
+    s_mapSx = g_bbW / cw;
+    s_mapSy = g_bbH / ch;
+    io.DisplaySize = ImVec2(g_bbW, g_bbH);
+    if (GetForegroundWindow() != g_gpWnd) return;
+    POINT pt;
+    if (GetCursorPos(&pt) && ScreenToClient(g_gpWnd, &pt)) io.AddMousePosEvent(pt.x * s_mapSx, pt.y * s_mapSy);
+}
+
+// After VrOverlayMap, before ImGui::NewFrame: the style follows back buffer / client height when it moves by more than 2 %
+// (size switch, mirror window, window resize), so the UI keeps its size on screen
+static void VrStyleFollowMap() {
+    const float d = s_mapSy - s_styleMap, tol = 0.02f * s_styleMap;
+    if (d <= tol && d >= -tol) return;
+    s_styleMap = s_mapSy;
+    ApplyStyleScale(g_gp.scale);
+}
+
+// ============================================================================================
 // ImGui lifetime + frame
 // ============================================================================================
 static void InitBody(IDirect3DDevice9* dev) {
@@ -422,6 +489,8 @@ static void FrameBody() {
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    VrOverlayMap(io); // [VR] S6: DisplaySize = back buffer, mouse client -> back buffer (Ex device only)
+    VrStyleFollowMap();
     ImGui::NewFrame();
     if (justClosed) ImGui::SetWindowFocus(NULL); // drop keyboard focus / an active text field of the closed menu
     GPHighlightDraw(g_bbW, g_bbH); // background draw list; own SEH per game read
@@ -460,7 +529,7 @@ static bool RTIsBackbuffer(IDirect3DDevice9* dev) {
 }
 
 static void DrawOverlay(IDirect3DDevice9* dev, bool ownScene) {
-    if (g_gpFault || g_devLost || !g_gpWnd) return;
+    if (g_gpFault || g_devLost || !g_gpWnd || g_vr.d3d.deviceDead) return; // [VR] D4: hung / removed device
     if (dev->TestCooperativeLevel() != D3D_OK) return;
     CsInit();
     EnterCriticalSection(&g_imCs);
@@ -526,8 +595,10 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
         GPHotkeyPresent();    // v9.2: grab hotkey (lock via GPLockSet) + pin toasts, before the lock upkeep below
         GPHighlightPresent(); // v9.2: lock upkeep + locked-target tint (after all game logic, before the next render)
         if (WantsFrame() && !g_drawnThisFrame) DrawOverlay(dev, true); // EndScene missed the back buffer
-        GPRpcCapturePresent(dev); // v9.4: frame.capture (after any overlay draw, outside every scene)
+        GPRpcCapturePresent(dev); // v9.4: frame.capture (after any overlay draw, outside every scene); also vr.capture
     }
+    // [VR] o_Present is VrHook_Present on the Ex device: the stereo Present skip (MirrorMode=off / MirrorFps) is decided there,
+    // after everything above, so the overlay's Present work and both MCP captures run on every frame
     g_drawnThisFrame = false;
     HRESULT hr = o_Present(dev, a, b, w, r);
     if (hr == D3DERR_DEVICELOST) InterlockedExchange(&g_devLost, 1);
@@ -603,6 +674,7 @@ void GPOverlay_OnMsg(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!g_imWin32 || g_gpFault) return;
     CsInit();
     EnterCriticalSection(&g_imCs);
+    if (m == WM_MOUSEMOVE && VrMapActive()) l = VrMapLParam(l); // [VR] S6: client -> back-buffer coordinates
     ImGui_ImplWin32_WndProcHandler(h, m, w, l);
     LeaveCriticalSection(&g_imCs);
 }

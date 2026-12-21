@@ -41,6 +41,7 @@
 #include "gpigman.h"
 #include "gpig_sigs.h"
 #include "gpig_trigtypes.h"
+#include "gpig_vr.h" // VrFpTick (TickBody), VrBodyTick (Hook_Tick)
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -862,11 +863,59 @@ static int RunAction(const GPReq& r) { // 2 = run again next tick (ACT_OBJ only)
     return 0;
 }
 
-static int RunActionSEH(const GPReq* r, int* res) { // 1 = ran (*res = RunAction result), 0 = exception
+// ---- exception record for the "aborted" log lines (main thread) ----
+// GPSehCapture is the __except filter: it copies code, faulting address and, for an access violation, the access kind and
+// the data address into rec[4] = {code, address, kind, data} and answers EXCEPTION_EXECUTE_HANDLER. GPSehDescribe formats
+// that record as "code 0xC0000005 at GForce.exe+0x15D00 (0x00415D00), read of 0x00000068". The handler that catches it
+// has unwound engine code in the middle of its work (locks, counters, half-built objects stay as they were): nothing
+// after such an abort counts as recovered.
+int GPSehCapture(EXCEPTION_POINTERS* ep, DWORD* rec) {
+    rec[0] = rec[1] = rec[2] = rec[3] = 0;
+    if (ep && ep->ExceptionRecord) {
+        const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+        rec[0] = er->ExceptionCode;
+        rec[1] = (DWORD)(ULONG_PTR)er->ExceptionAddress;
+        if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+            rec[2] = (DWORD)er->ExceptionInformation[0] + 1; // 1 read, 2 write, 9 execute (DEP)
+            rec[3] = (DWORD)er->ExceptionInformation[1];
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void GPSehDescribe(const DWORD* rec, char* buf, size_t cap) {
+    char mod[64] = "";
+    DWORD off = 0;
+    HMODULE hm = NULL;
+    if (rec[1] && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     (LPCSTR)(ULONG_PTR)rec[1], &hm) && hm) {
+        char path[MAX_PATH];
+        const DWORD n = GetModuleFileNameA(hm, path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            const char* base = path;
+            for (const char* p = path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+            strncpy_s(mod, sizeof(mod), base, _TRUNCATE);
+            off = rec[1] - (DWORD)(ULONG_PTR)hm;
+        }
+    }
+    const char* kind = rec[2] == 1 ? "read of" : rec[2] == 2 ? "write to" : rec[2] == 9 ? "execute at" : rec[2] ? "access to" : "";
+    char at[96];
+    if (mod[0]) _snprintf_s(at, sizeof(at), _TRUNCATE, "%s+0x%X (0x%08X)", mod, off, rec[1]);
+    else _snprintf_s(at, sizeof(at), _TRUNCATE, "0x%08X (no module)", rec[1]);
+    if (kind[0]) _snprintf_s(buf, cap, _TRUNCATE, "code 0x%08X at %s, %s 0x%08X", rec[0], at, kind, rec[3]);
+    else _snprintf_s(buf, cap, _TRUNCATE, "code 0x%08X at %s", rec[0], at);
+}
+
+static DWORD g_actSeh[4]; // main thread: the record of the last RunActionSEH abort
+// gpig_objact.cpp: engine-abort latch (refuses its engine sends / object actions until a level reload) and its per-frame reset
+void GPObjAbortNote(const char* what);
+void GPObjAbortEpoch(int flow);
+
+static int RunActionSEH(const GPReq* r, int* res) { // 1 = ran (*res = RunAction result), 0 = exception (g_actSeh)
     __try {
         *res = RunAction(*r);
         return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (GPSehCapture(GetExceptionInformation(), g_actSeh)) {
         return 0;
     }
 }
@@ -902,7 +951,13 @@ static void Drain(int drain, int flow) {
         if (r.rpcId && !GPRpcClaim(r.rpcId)) { GPLog("[MCP] #%u %s skipped: the call was cancelled or timed out", r.rpcId, GPActionName(r.action)); continue; }
         int res = 0;
         if (!RunActionSEH(&r, &res)) {
-            GPLogNow("%s raised an exception and was aborted", GPActionName(r.action));
+            char ex[160];
+            GPSehDescribe(g_actSeh, ex, sizeof(ex));
+            GPLogNow("%s raised an exception and was aborted (%s): the engine call stopped mid-way, not recovered; "
+                     "the game may be unstable until a level reload", GPActionName(r.action), ex);
+            char ab[200];
+            _snprintf_s(ab, sizeof(ab), _TRUNCATE, "%s aborted (%s)", GPActionName(r.action), ex);
+            GPObjAbortNote(ab);
             if (r.rpcId) GPRpcOnReqDone(r.rpcId, GPRD_EXCEPTION, 0, "");
         } else if (res == 2) { // v1.3: ACT_OBJ deferred (one message per trigger per tick / onmessage thread busy)
             EnterCriticalSection(&g_qCs);
@@ -923,6 +978,7 @@ static void TickBody() {
     GPObjTickBegin();                                // v1.3: per-tick message limiter (Object actions panel)
     Drain(DRAIN_TICK, 3);
     GPPlayerTick();                                  // v1.4: noclip upkeep, noclip / jump requests, jump watch (own SEH frame)
+    VrFpTick();                                      // VR first person: all-fours key, stance rules, eye casts (gpig_vr_fp.cpp)
     GPSpawnTick();                                   // v9.5 spcore: spawner jobs / record ops (own SEH frame, one step per tick)
     if (GPFeatureOk(GF_OBJ_PANEL)) GPObjTick();      // v1.3: 60-tick watch after an object action (own SEH frame)
     if (GPFeatureOk(GF_ENEMY_PANEL)) GPEnemyTick(); // F15 pending latch + trace (own SEH frame)
@@ -949,11 +1005,13 @@ static void TickBody() {
     }
 }
 
+static DWORD g_tickSeh[4]; // main thread: the record of the last TickBodySEH abort
+
 static int TickBodySEH() {
     __try {
         TickBody();
         return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (GPSehCapture(GetExceptionInformation(), g_tickSeh)) {
         return 0;
     }
 }
@@ -962,6 +1020,10 @@ static void __fastcall Hook_Tick(void* env, void* edx) {
     DWORD tid = GetCurrentThreadId();
     if (!g_tidTick) { g_tidTick = tid; GPLog("thread: first TICK on tid %u (main %u)", tid, g_mainTid); }
     if (tid == g_mainTid) {
+        // VR body (gpig_vr_body.cpp): the flat test's restore, in VR a backstop. First and in every flow, so neither a flow
+        // change since Present nor an exception in TickBody leaves the edits in place for this update (memory writes in
+        // the unit's own SEH blocks, no game call)
+        VrBodyTick();
         if (GameFlowId() == 3 && !TickBodySEH()) {
             InterlockedExchange(&g_godMode, 0);
             InterlockedExchange(&g_infLives, 0);
@@ -969,7 +1031,13 @@ static void __fastcall Hook_Tick(void* env, void* edx) {
             GPObjCancelAll();
             GPPlayerOnFault(); // v1.4: jump request dropped; noclip leaves (placed) in the next good flow-3 tick
             GPSpawnCancelAll("TICK exception"); // v9.5 spcore
-            GPLogNow("TICK body raised an exception: god mode / infinite lives / enemy trace / object watch switched off");
+            char ex[160];
+            GPSehDescribe(g_tickSeh, ex, sizeof(ex));
+            GPLogNow("TICK body raised an exception (%s): god mode / infinite lives / enemy trace / object watch switched off; "
+                     "engine code may have stopped mid-way, the game may be unstable until a level reload", ex);
+            char ab[200];
+            _snprintf_s(ab, sizeof(ab), _TRUNCATE, "TICK body aborted (%s)", ex);
+            GPObjAbortNote(ab);
             GPRpcOnFault("TICK body exception"); // v9.4: event + a claimed assistant call is answered "exception"
         }
     } else {
@@ -982,6 +1050,7 @@ static void __fastcall Hook_Tick(void* env, void* edx) {
 void GPDrainFrame() {
     if (!g_gpActive || GetCurrentThreadId() != g_mainTid) return;
     __try {
+        GPObjAbortEpoch(GameFlowId()); // engine-abort latch: cleared once a level reload is seen
         Drain(DRAIN_FRAME, GameFlowId());
         GPPlayerFrame(); // v1.4: lock epoch (reset flows / map / death) + undo epoch; noclip patches removed on a lock reset
         GPEnemyFrame();  // v1.5: [Target] TraceModes follows the lock (also with the menu closed)

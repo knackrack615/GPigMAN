@@ -61,6 +61,14 @@
 //     gpig_vision.h; [Overlay] VisionShape 1), Doorway block (gpig_doorway.cpp, generated gpig_doortab.h), the msc_leveld
 //     map-name cache for developer maps (proxy_mapnames.cpp, read by MapName), Force stun + the stun-task readout (generated
 //     gpig_stuntab.h) and the Target tab's catalog message rows over MCP (entity.actions keys 0xF0000..). No code patches.
+//   * [VR] (gpig_vr_*.cpp, gpig_vr.h): Enabled=1 runs the game on a Direct3D 9Ex device (MANAGED -> DEFAULT remap, lock-pitch
+//     shim, forced windowed), the native-size lock ([VR] Resolution, Settings "Apply size") and the OpenXR probe ([VR] Mode=Probe).
+//     Stereo ([VR] Stereo, gpig_vr_render.cpp): the engine's dual-eye loop into a shared eye texture; its culling fov uses the
+//     0x46C0EF hook (ProxyVrFovHook).
+//     Headset (Settings > VR "Enter VR", [VR] Mode=Auto): an OpenXR session (gpig_vr_xr.cpp) shows the eye texture in the
+//     headset; the VR limiter (gpig_vr_loop.cpp) replaces the adaptive-limiter call at 0x6142FF while VR is on and sets each
+//     tick's rate through ProxySetRate (the per-tick rate hook below, so it needs [Display] FixTiming=1).
+//     Enabled=0 (default): none of it runs.
 //
 // Install: copy d3d9.dll (+ optional gforce_fix.ini) next to GForce.exe. Uninstall: delete them.
 // Build (x86!): build_imgui.cmd (the 6 gpig_imgui_*.cpp wrappers), then build_gpig.cmd (the other 20 .cpp files of this
@@ -78,6 +86,7 @@
 #include <intrin.h>
 #include "proxy_shared.h"
 #include "gpigman.h"
+#include "gpig_vr.h"
 
 #if !defined(_M_IX86)
 #error "Build this as 32-bit (x86): GForce.exe is a 32-bit process."
@@ -282,6 +291,7 @@ static void InitPathsAndConfig() {
     ReadTargetConfig(); // v9.3b
     ReadMcpConfig();    // v9.4
     ReadSpawnConfig();  // v9.5 spcore
+    VrCoreReadIni(g_iniPath); // [VR] keys into g_vr.cfg (gpig_vr_core.cpp): values only, no log, no thread
     GetPrivateProfileStringW(L"Debug", L"DumpPath", L"", g_dumpPath, MAX_PATH, g_iniPath);
     if (!g_dumpPath[0]) swprintf_s(g_dumpPath, MAX_PATH, L"%sGForce_memdump.exe", exe);
     if (g_cfg.log) { // start a fresh log each launch
@@ -334,6 +344,41 @@ bool Readable(const void* p, SIZE_T size) {
     if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
     if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
     return (const BYTE*)p + size <= (const BYTE*)mbi.BaseAddress + mbi.RegionSize;
+}
+
+// Region cache for the SEH-guarded per-frame game reads (first person, Mooch steering): one VirtualQuery per region and
+// frame instead of one per read (VirtualQuery is a kernel call; per-read queries cost the VR frame ~10 ms). Only the
+// thread that called ReadableFastFrame (the device thread, at each Present) uses the cache; other threads take Readable.
+// A region freed after its query in the same frame is caught by the caller's __try, which calls ReadableFastDrop.
+struct RcEnt { ULONG_PTR lo, hi; };
+static const UINT kRcCap = 16;
+static RcEnt s_rc[kRcCap];
+static UINT s_rcN, s_rcNext;
+static volatile DWORD s_rcTid;
+
+void ReadableFastFrame() {
+    s_rcTid = GetCurrentThreadId();
+    s_rcN = 0;
+}
+
+void ReadableFastDrop() {
+    if (GetCurrentThreadId() == s_rcTid) s_rcN = 0;
+}
+
+bool ReadableFast(const void* p, SIZE_T size) {
+    if (GetCurrentThreadId() != s_rcTid) return Readable(p, size);
+    const ULONG_PTR lo = (ULONG_PTR)p, hi = lo + size;
+    if (hi < lo) return false;
+    for (UINT i = 0; i < s_rcN; i++)
+        if (lo >= s_rc[i].lo && hi <= s_rc[i].hi) return true;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    const ULONG_PTR rlo = (ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+    RcEnt& e = s_rc[s_rcN < kRcCap ? s_rcN++ : (s_rcNext++ % kRcCap)];
+    e.lo = rlo;
+    e.hi = rhi;
+    return hi <= rhi;
 }
 
 static void ProbeKnownBuilds() {
@@ -620,6 +665,10 @@ static bool IsHandlerDrivenWorldCam(DWORD cam) {
 
 static void __fastcall Hook_GameplaySetVp(void* cam, void* edx, const int* rect, float fovRad) {
     float out = fovRad;
+    if (VrRenderCullFov((DWORD)cam, fovRad, &out)) { // [VR] stereo: culling fov covering both eyes (FOVScale not applied)
+        o_SetVpInt(cam, edx, rect, out);
+        return;
+    }
     int flow = -2;
     bool world = false;
     const float k = g_cfg.fovScale;
@@ -651,6 +700,21 @@ static bool PatchFovSite() {
     VirtualProtect(site + 1, 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), site, 5);
     g_fovHooked = true;
+    return true;
+}
+
+static bool g_fovHookByVr = false; // [VR] the hook is in place for the stereo culling fov only
+
+// [VR] put the stock call 0x4676D0 back at 0x46C0EF when it holds Hook_GameplaySetVp
+static bool UnpatchFovSite() {
+    BYTE* site = (BYTE*)0x0046C0EF;
+    if (site[0] != 0xE8 || *(LONG*)(site + 1) != (LONG)((DWORD)&Hook_GameplaySetVp - 0x0046C0F4)) return false;
+    DWORD old;
+    if (!VirtualProtect(site + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    InterlockedExchange((volatile LONG*)(site + 1), (LONG)(0x004676D0 - 0x0046C0F4));
+    VirtualProtect(site + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    g_fovHooked = false;
     return true;
 }
 
@@ -1097,6 +1161,19 @@ static DWORD g_devTid = 0; // thread that created the device = the game's main t
 static bool OnMainThreadOnly() { return g_devTid && GetCurrentThreadId() == g_devTid; }
 bool ProxyOnMainThread() { return OnMainThreadOnly(); } // v9.3b: for the live appliers in proxy_phys.cpp
 
+// [VR] the VR limiter (gpig_vr_loop.cpp) sets each XR frame's tick rate through the same path as the stock limiter's two
+// 0x60B137 calls: the game's rate setter plus the timing fixes' per-tick gates (OnRateTick). Needs the rate hook
+// (InstallTimingCore, [Display] FixTiming).
+bool ProxySetRate(int rate) {
+    if (!g_tRate || !OnMainThreadOnly()) return false;
+    Hook_SetRate(rate);
+    return true;
+}
+const char* ProxyVrRateWhy() {
+    if (!g_tRate) return "the timing rate hook is not installed: [Display] FixTiming=1 (or turned on in Settings) is needed for VR pacing";
+    return NULL;
+}
+
 const char* ProxyApplyFovScale(float k) {
     if (!OnMainThreadOnly()) return "not on the main thread";
     if (!(k >= 0.5f && k <= 2.0f)) return "out of range (0.5 .. 2.0)";
@@ -1106,6 +1183,25 @@ const char* ProxyApplyFovScale(float k) {
     if (!BytesAt(0x0046C0EF, "E8 DC B5 FF FF")) return "call site 0x46C0EF not as expected";
     if (!PatchFovSite()) return "VirtualProtect failed";
     Log("fov: gameplay-only FOV hook installed live at 0x46C0EF (FOVScale=%.3f)", k);
+    return NULL;
+}
+
+const char* ProxyVrFovHook(bool on) {
+    if (!OnMainThreadOnly()) return "not on the main thread";
+    if (on) {
+        if (g_fovHooked) return NULL;
+        if (!IsKnownBuild()) return "build not recognised";
+        if (!BytesAt(0x0046C0EF, "E8 DC B5 FF FF")) return "call site 0x46C0EF not as expected";
+        if (!PatchFovSite()) return "VirtualProtect failed";
+        g_fovHookByVr = true;
+        Log("fov: gameplay FOV hook installed at 0x46C0EF for the VR stereo culling fov");
+        return NULL;
+    }
+    if (!g_fovHooked || !g_fovHookByVr) return NULL;
+    if (g_cfg.fovScale != 1.0f) { g_fovHookByVr = false; return NULL; } // FOVScale uses it: it stays
+    g_fovHookByVr = false;
+    if (!UnpatchFovSite()) return "call site 0x46C0EF holds other bytes";
+    Log("fov: stock call back at 0x46C0EF (VR stereo off, FOVScale=1.0)");
     return NULL;
 }
 
@@ -1266,6 +1362,10 @@ static DWORD g_camMask = kCamDistDefaultMask;  // effective mode mask read by bo
 static DWORD g_camRetA = 0x0051A241, g_camRetB = 0x0052DC6F;
 static bool g_camInstalled = false, g_camRamp = false;
 static char g_camWhy[96] = "";
+// VR first person (ProxyCamDistVrOverride): the caves use g_camVrM with kCamDistVrMask while on
+static bool g_camVrOn = false;
+static float g_camVrM = 1.0f;
+static const DWORD kCamDistVrMask = 0x01477E04; // 02 09 0A 0B 0C 0D 0E 10 11 12 16 18
 static const BYTE kCamOrigA[5] = {0xD9, 0x44, 0x24, 0x14, 0x53};
 
 // Gate (both caves, ecx = handler, ecx/edx free, flags dead): main handler [[0x915750]+0x144] == ecx,
@@ -1409,7 +1509,7 @@ const char* ProxyApplyCamDistScale(float k) {
         if (why) return why;
     }
     g_cfg.camDistScale = k;                  // target; ProxyCamDistFrame eases g_camM toward it
-    if (!g_camRamp || !g_camInstalled) g_camM = k;
+    if ((!g_camRamp || !g_camInstalled) && !g_camVrOn) g_camM = k; // VR first person: applies after it
     return NULL;
 }
 
@@ -1418,7 +1518,34 @@ const char* ProxyApplyCamDistMask(DWORD mask) {
     const DWORD eff = mask & ~kCamDistForbiddenMask;
     if (eff != mask) Log("camdist: mode mask 0x%08X -> 0x%08X (forbidden modes 0x%08X removed)", mask, eff, kCamDistForbiddenMask);
     g_cfg.camDistMask = eff;
-    g_camMask = eff; // the next camera update uses it (a masked/unmasked switch pops by the factor m)
+    if (!g_camVrOn) g_camMask = eff; // the next camera update uses it (a masked/unmasked switch pops by the factor m)
+    return NULL;
+}
+
+// VR first person (gpig_vr_fp.cpp at Present): the rig shrink. On: the caves (installed here when needed) scale the
+// gameplay modes of kCamDistVrMask by m, no ramp. Off: the user's mask and CamDistScale back at once (first person blinks
+// over the cut; the ramp eases only the user's own changes and holds outside gameplay, where a cutscene would keep the
+// shrunk distance).
+const char* ProxyCamDistVrOverride(float m, bool on) {
+    if (!OnMainThreadOnly()) return "not on the main thread";
+    if (on) {
+        if (!(m >= 0.02f && m <= 1.0f)) return "out of range (0.02 .. 1.0)";
+        if (!g_camInstalled) {
+            const char* why = InstallCamDist("vr");
+            if (why) return why;
+        }
+        if (!g_camVrOn) Log("camdist: VR first person: rig x%.3f on modes 0x%08X", m, kCamDistVrMask);
+        g_camVrOn = true;
+        g_camVrM = m;
+        g_camMask = kCamDistVrMask & ~kCamDistForbiddenMask;
+        g_camM = m;
+        return NULL;
+    }
+    if (!g_camVrOn) return NULL;
+    g_camVrOn = false;
+    g_camMask = g_cfg.camDistMask;
+    g_camM = g_cfg.camDistScale;
+    Log("camdist: VR first person off: back to x%.3f (mode mask 0x%08X)", g_cfg.camDistScale, g_cfg.camDistMask);
     return NULL;
 }
 
@@ -1436,7 +1563,7 @@ void ProxyCamDistFrame() {
     if (!OnMainThreadOnly()) return;
     g_camRamp = true;
     const float t = g_cfg.camDistScale;
-    if (!g_camInstalled || g_camM == t) return;
+    if (!g_camInstalled || g_camM == t || g_camVrOn) return; // VR first person holds its own multiplier
     float dt = 0.0f;
     int flow = -1;
     if (!CamRampInputs(&dt, &flow) || flow != 3) return; // hold outside gameplay
@@ -1455,6 +1582,8 @@ void ProxyCamDistGet(ProxyCamDist* o) {
     o->now = g_camM;
     o->mask = g_camMask;
     o->why = g_camWhy;
+    o->vr = g_camVrOn;
+    o->vrM = g_camVrM;
 }
 
 void ProxyGetRuntime(ProxyRuntime* o) {
@@ -1485,6 +1614,7 @@ static void OnDeviceReady() {
     InstallCamDistAtStart(); // v9.2: patches only when CamDistScale != 1.0
     DumpImage();
     GPig_OnDeviceReady();
+    VrCoreOnDeviceReady(); // [VR] Mode=Probe: the startup probe thread (Enabled=1 only)
 }
 
 // --------------------------------------------------------------------------------------------
@@ -1562,6 +1692,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PA
         FixPresentParams(d3d, cp.AdapterOrdinal, pp, "Reset");
         d3d->Release();
     }
+    if (VrD3d9OwnsDevice(dev)) return VrD3d9Reset(dev, pp, o_Reset); // [VR] D5 + S2 + S4 on the Ex device (own pre/post reset)
     GPig_PreReset(dev);
     HRESULT hr = o_Reset(dev, pp);
     Log("Reset -> 0x%08X", (unsigned)hr);
@@ -1582,17 +1713,23 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateDevice(IDirect3D9* self, UINT adapte
     if (pp) orig = *pp;
     FixPresentParams(self, adapter, pp, "CreateDevice");
     flags = GPig_AdjustCreateFlags(flags); // unchanged unless the GPigMAN overlay is enabled
-    HRESULT hr = o_CreateDevice(self, adapter, type, wnd, flags, pp, out);
-    Log("CreateDevice(adapter %u, flags 0x%X) -> 0x%08X", adapter, flags, (unsigned)hr);
-    if (FAILED(hr) && pp && memcmp(&orig, pp, sizeof(orig)) != 0) {
-        *pp = orig;
+    HRESULT hr;
+    if (VrD3d9IsExObject(self)) { // [VR] D1 + S1: CreateDeviceEx, size lock, fallback chain (no original-parameter retry)
+        hr = VrD3d9CreateDevice(self, adapter, type, wnd, flags, pp, &orig, out, o_CreateDevice, p_Direct3DCreate9);
+    } else {
         hr = o_CreateDevice(self, adapter, type, wnd, flags, pp, out);
-        Log("CreateDevice retry with original params -> 0x%08X", (unsigned)hr);
+        Log("CreateDevice(adapter %u, flags 0x%X) -> 0x%08X", adapter, flags, (unsigned)hr);
+        if (FAILED(hr) && pp && memcmp(&orig, pp, sizeof(orig)) != 0) {
+            *pp = orig;
+            hr = o_CreateDevice(self, adapter, type, wnd, flags, pp, out);
+            Log("CreateDevice retry with original params -> 0x%08X", (unsigned)hr);
+        }
     }
     if (SUCCEEDED(hr) && out && *out) {
         if (!g_devTid) g_devTid = GetCurrentThreadId();
         bool ok = PatchSlot(*(void***)*out, 16, (void*)Hook_Reset, (void**)&o_Reset);
         Log("Reset hook %s", ok ? "installed" : "FAILED");
+        VrD3d9OnDeviceCreated(*out); // [VR] Ex device status; its Present / Create* hooks are in already, so the overlay chains onto them
         GPig_OnDeviceCreated(*out, wnd ? wnd : (pp ? pp->hDeviceWindow : NULL));
         OnDeviceReady();
     }
@@ -1602,7 +1739,8 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateDevice(IDirect3D9* self, UINT adapte
 extern "C" IDirect3D9* WINAPI Proxy_Direct3DCreate9(UINT sdk) {
     typedef IDirect3D9*(WINAPI * fn_t)(UINT);
     if (!p_Direct3DCreate9) { Log("FATAL: real Direct3DCreate9 not available"); return NULL; }
-    IDirect3D9* d3d = ((fn_t)p_Direct3DCreate9)(sdk);
+    IDirect3D9* d3d = VrD3d9Create(sdk, p_Direct3DCreate9Ex); // [VR] Enabled=1: the IDirect3D9Ex (D0); else NULL
+    if (!d3d) d3d = ((fn_t)p_Direct3DCreate9)(sdk);
     Log("Direct3DCreate9(%u) -> %p", sdk, d3d);
     if (d3d) {
         bool ok = PatchSlot(*(void***)d3d, 16, (void*)Hook_CreateDevice, (void**)&o_CreateDevice);
@@ -1618,10 +1756,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         InitPathsAndConfig();
-        Log("GPigMAN d3d9 proxy v9.5 loaded (RefreshRate=%u VSync=%u FOVScale=%.3f HUDScale=%.3f MenuScale=%.3f FPSLimit=%u FPSLimitAddr=0x%08X DumpImage=%u FixTiming=%u HitchPeriods=%u CamDistScale=%.3f CamDistModeMask=0x%08X LevelSelectButton=%u LevelSelectInPause=%u LevelSelectDevLevels=%u)",
+        Log("GPigMAN d3d9 proxy v9.5 loaded (RefreshRate=%u VSync=%u FOVScale=%.3f HUDScale=%.3f MenuScale=%.3f FPSLimit=%u FPSLimitAddr=0x%08X DumpImage=%u FixTiming=%u HitchPeriods=%u CamDistScale=%.3f CamDistModeMask=0x%08X LevelSelectButton=%u LevelSelectInPause=%u LevelSelectDevLevels=%u VR=%u)",
             g_cfg.refresh, g_cfg.vsync, g_cfg.fovScale, g_cfg.hudScale, g_cfg.menuScale, g_cfg.fpsLimit, g_cfg.fpsAddr, g_cfg.dump,
             g_cfg.fixTiming, g_cfg.hitchPeriods, g_cfg.camDistScale, g_cfg.camDistMask, g_cfg.levelSelectButton,
-            g_cfg.levelSelectInPause, g_cfg.levelSelectDevLevels);
+            g_cfg.levelSelectInPause, g_cfg.levelSelectDevLevels, g_vr.cfg.enabled);
+        VrCoreLogConfig(); // [VR] one "vr:" config line, only with Enabled=1
         if (!LoadRealD3D9()) {
             Log("FATAL: could not load system d3d9.dll");
             return FALSE;
@@ -1633,6 +1772,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         GPig_OnDetach(); // v9.3b: noclip slot stubs + pre-physics rel32 back to the game's values (memory writes only)
         ProxyPhysOnDetach(); // v9.3b: physics R1-R6 original bytes back where ours still are (memory writes only)
         ProxyLevelSelectOnDetach(); // v9.4: Level Select A1 / A2 / P3 stock calls back where ours (memory writes only)
+        VrD3d9OnDetach(); // [VR] F1 call, stereo patch bytes, eye separation, noise bit, builder / timing / S7 slots back where ours (memory writes only)
     }
     return TRUE;
 }

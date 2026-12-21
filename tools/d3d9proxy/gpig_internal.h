@@ -37,6 +37,10 @@ struct GPigConfig {
     // ---- v9.5 vision begin ----
     int visionDraw;    // [Overlay] VisionShape: range ring + cone of the focused enemy while the menu is open (kDefVisionShape, proxy_shared.h)
     // ---- v9.5 vision end ----
+    // Missiles on foot (gpig_missile.cpp), [Player] keys read by GPHotkeyLoadIni; both live, main thread. Last members: the
+    // g_gp initializer (gpig_core.cpp) leaves them 0 = the defaults.
+    int missileKey;     // [Player] MissileKey: hotkey code without modifiers (keyboard key, or VK 0x05 / 0x06 = Mouse 4 / 5), default none
+    int missileLockAny; // [Player] MissileLockAny: 1 = lock any object the aim ray finds, 0 = living enemies only (default)
 };
 extern GPigConfig g_gp;
 extern bool g_gpActive;             // enabled + recognised build + overlay signatures OK
@@ -554,7 +558,11 @@ bool GPParseColor(const wchar_t* s, float* rgba); // "R,G,B,A" floats 0..1 (clam
 
 // ---- hotkeys, pinned mode, grab, toast (gpig_hotkey.cpp, v1.2 / proxy v9.2) ----
 // v1.4: GPHK_NOCLIP is a hotkey; GPHK_NC_UP .. GPHK_NC_BOOST are HELD keys (GPHotkeyIsHeld): never matched as hotkeys.
-enum { GPHK_TOGGLE = 0, GPHK_PIN, GPHK_GRAB, GPHK_NOCLIP, GPHK_NC_UP, GPHK_NC_DOWN, GPHK_NC_BOOST, GPHK_COUNT };
+// GPHK_MISSILE and GPHK_VR_FOURS ([VR] FoursKey, first-person Darwin's all-fours key) are hotkeys whose press raises
+// nothing: each is swallowed and hidden from the game while held, and gpig_missile.cpp / gpig_vr_fp.cpp poll the real key
+// in the TICK (no modifiers; Mouse 4 / Mouse 5 allowed for these two slots only).
+enum { GPHK_TOGGLE = 0, GPHK_PIN, GPHK_GRAB, GPHK_NOCLIP, GPHK_MISSILE, GPHK_VR_FOURS, GPHK_NC_UP, GPHK_NC_DOWN, GPHK_NC_BOOST,
+       GPHK_COUNT };
 enum { GPHK_FIRST_HELD = GPHK_NC_UP };
 enum { GPHK_VKMASK = 0xFF, GPHK_CTRL = 0x100, GPHK_SHIFT = 0x200, GPHK_ALT = 0x400, GPHK_MODS = 0x700 };
 enum { GPCAP_IDLE = 0, GPCAP_WAIT, GPCAP_DONE };
@@ -574,14 +582,17 @@ void GPHotkeyCaptureStart(int which);                   // Settings "Rebind": th
 void GPHotkeyCaptureCancel();
 int GPHotkeyCapturePoll(int which, int* code);          // GPCAP_*; GPCAP_DONE hands out the code once
 bool GPHotkey_OnMsg(UINT m, WPARAM w, LPARAM l);        // WndProc: true = message consumed
+bool GPHotkey_OnMouseMsg(UINT m, WPARAM w, LPARAM l);   // WndProc WM_XBUTTONDOWN: a Rebind of the missile / all-fours key takes Mouse 4 / 5
 void GPHotkey_ReleaseAll();                             // WndProc focus loss: forget held hotkey keys
 void GPHotkey_FilterKeyboard(BYTE* dik256);             // DI keyboard GetDeviceState: hide held hotkey keys
 bool GPHotkey_MaskAsync(int vk);                        // GetAsyncKeyState hook: hotkey key held
+bool GPHotkeyMissileHeld();                             // the missile key (keyboard) is down and its press matched the missile slot
+bool GPHotkeyFoursHeld();                               // the all-fours key (keyboard) is down and its press matched its slot
 void GPPinSet(bool on);                                 // pin (closes the menu if open) / unpin
 void GPHotkeyPresent();                                 // Present hook, main thread: grab request + pin toasts
 void GPToast(int kind, const char* fmt, ...);           // main thread; about 2 s
-bool GPToastActive();
-void GPToastDraw(float bbW, float bbH);                 // inside the ImGui frame (background draw list)
+bool GPToastActive();                                   // a toast shows, or the missile HUD wants the frame (GPMissileWantsFrame)
+void GPToastDraw(float bbW, float bbH);                 // inside the ImGui frame (background draw list): missile HUD, then the toast
 DWORD GPEnemyAimPick();                  // gpig_enemy.cpp: best MO_ candidate in the aim cone (picker score, filter Enemies)
 void GPGrabNow();                        // v1.5: the grab (Home) right now: scan target -> aimed enemy -> aim pick (PickFilter)
 
@@ -679,6 +690,108 @@ void GPJumpDrawLockRow(const GPLock* lk);
 void GPJumpDrawStatusInline();             // Target tab identity line: "jump: ..." (same line, no newline of its own)
 void GPPlayerDrawSection();                // Player tab: Noclip (v1.5: Jump to / Undo live in the Target tab's lock row)
 void GPSectionWarpDraw();                  // v1.5 Level tab: every PL_StartPoint + dev-hub alcoves, two-click Warp (TICK)
+// Drive RDV attach gate shared with Jump to / noclip: the Jump-to gate set (flow 3, GFM idle, Darwin on the ground in the
+// normal camera, no RDV / Death task, HP) plus noclip off and no jump / warp / noclip request waiting. NULL = allowed;
+// buf = room for a formatted reason. Main thread, reads only.
+const char* GPPlayerRdvGate(char* buf, size_t cap);
+// Leave gate for the game's own RDV (gpig_rdv.cpp): flow 3, GFM idle, no control lock, no jump / warp / noclip request
+// waiting. NULL = allowed. Main thread, reads only.
+const char* GPPlayerRdvLeaveGate();
+// Missiles on foot gate (gpig_missile.cpp): flow 3, no Drive RDV request / attach / leave, GFM idle, Darwin controlled (not
+// Mooch), physics and motor tasks, no RDV / Death task, HP, no control lock count, noclip off, no jump / warp / noclip
+// request waiting (no grounded / camera-mode test: the RDV paint has none). NULL = allowed. Main thread, reads only.
+const char* GPPlayerMissileGate(char* buf, size_t cap);
+
+// ---- Drive RDV (gpig_rdv.cpp): Darwin drives the RDV vehicle on any map, in memory only; Leave also leaves the game's own RDV ----
+// Every write / engine call runs in GPRdvTick (TICK, flow 3) after the file's own signature table matched.
+void GPRdvTick();                          // GPPlayerTick: kept IO_RDV release, attach verify / upkeep / leave, queued request
+void GPRdvFrame();                         // GPPlayerFrame (Present): level change -> session forgotten, request dropped
+void GPRdvDrawSection();                   // Player tab, after Noclip: Drive RDV / Leave RDV, back-in-the-RDV-after-a-death, status line
+const char* GPRdvBlockWhy();               // GateWhy (Jump to / noclip): non-NULL while a request waits or the RDV attaches / leaves
+// want 1 = drive, 2 = leave (the drive of this feature, else the game's own RDV), 0 = toggle; keepOnDeath = the respawn
+// recreates the RDV (drive: h+0x26D0 = 1; leaving the game's RDV: h+0x26D0 left, else written 0); dryRun = gates only.
+// NULL = queued (or allowed for dryRun), else why not. Main thread (UI / MCP drain); carries GPRpcEnqueueId().
+const char* GPRdvRequest(int want, bool keepOnDeath, bool dryRun);
+void GPRdvStatus(const char** state, const char** status); // main thread: "off" / "requested" / "attaching" / "on" / "leaving" / "ending" + last line
+const char* GPRdvLeaveTarget();            // main thread: what a leave acts on: "drive_rdv" / "game" (the game's own RDV) / "none"
+
+// ---- Missiles on foot (gpig_missile.cpp): the RDV's homing launcher fired by Darwin on foot, on [Player] MissileKey ----
+// Every write / engine call runs in GPMissileTick (TICK, flow 3) after the file's own signature table matched.
+void GPMissileTick();                      // GPPlayerTick, after GPRdvTick: key / MCP hold, equip, paint, fire, put away
+void GPMissileFrame();                     // GPPlayerFrame (Present): level change -> session and MCP hold dropped
+void GPMissileDrawSection();               // Player tab, after Drive RDV: state, locks, ammo, launcher + helmet modes, buttons
+const char* GPMissileBlockWhy();           // GPPlayerRdvGate: non-NULL while painting or firing
+bool GPMissileWantsFrame();                // the HUD wants the overlay frame although the menu is closed (flows 3 / 4)
+void GPMissileDraw(float bbW, float bbH);  // inside the ImGui frame (background draw list): lock rings, aim cross, status text
+// MCP missiles.hold: on = the missile key held by the assistant (ORed with the real key); off = released (the next tick
+// fires at the locks). The hold ends without firing 5 s after the last on:true, with the kill switch (GPRpcActionsOn) or
+// the Player tab's Cancel. dryRun = gates only. *holding = the assistant's hold is on when the call arrives. NULL = done,
+// else why not. Main thread.
+const char* GPMissileHold(bool on, bool dryRun, bool* holding);
+const char* GPMissileAmmoRequest(bool mcp); // "+50 missile ammo" in the next TICK; NULL = queued. Main thread.
+struct GPMissileLockView { DWORD handle, item; float pos[3]; bool enemy; char name[48]; };
+struct GPMissileView {
+    const char* state;                     // "off" / "painting" / "firing" / "ready"
+    bool sigsOk, read, mcpHold, owned, lockAny;
+    int locks, maxLocks, ammo, ammoMax, firstActive, launcherIdx, keyCode;
+    GPMissileLockView lock[8];
+    DWORD launcher, lMode, lPrevMode, lItem, lJoint; int s658, s67C, s720, s754; float cooldown; // launcher L (+0x658 ...)
+    DWORD goggle, gMode, gItem;            // the helmet (GadgetGoggle)
+    char keyName[48];
+    char why[200];                         // a press would be refused: why ("" = it would start painting)
+    char last[320];                        // last status line
+};
+void GPMissileGetView(GPMissileView* v);   // main thread (UI, MCP missiles.state); reads only
+// Readouts of gpig_missile.cpp's own state (main thread, no game reads): lock i's verdict label ("" = none, e.g. "deflects
+// from the front"); the deflect guard (windowLeft = seconds it keeps walking after the last volley, watched = missiles in
+// its table, the counts since the window opened; false = its signatures did not match, all zero).
+const char* GPMissileLockVerdict(int i);
+bool GPMissileDeflectStats(float* windowLeft, int* watched, int* tracked, int* deflected, int* released, int* expired);
+// [Player] MissileSounds: off = the game's ids everywhere (silent on maps without an RDV bank); standin = ids of the same role
+// that every level bank holds, on maps without an RDV bank; graft = the RDV's own four sfx added to the resident speech
+// bank (gpig_sndgraft.cpp), with the stand-ins while the graft is not installed.
+enum { GPMSND_OFF = 0, GPMSND_STANDIN = 1, GPMSND_GRAFT = 2 };
+struct GPMissileSoundView {
+    bool ok;                               // the sound signatures matched and the sound step runs
+    int mode;                              // GPMSND_*
+    int rdvBank;                           // 1 = an RDV bank is loaded on this map, 0 = none, -1 = not decided yet
+    bool graftActive, standins;            // the graft is installed / the stand-in ids are in use on this map
+    DWORD lock, fire, boom, flight;        // ids that play on this map (lock 0 = no beep)
+    int scriptsSet, scriptsFound;          // effect-script commands holding the explosion id / found in the last pass
+};
+bool GPMissileSoundGet(GPMissileSoundView* v); // main thread; false = sound step off (signatures / fault)
+// Tuning rows ([Player] keys, read from gforce_fix.ini by gpig_missile.cpp on first use; main thread). Set refuses values
+// outside the row's range (NULL = applied).
+enum { GPMT_LOCK_IMMUNE = 0, GPMT_DEFL_BOUNCES, GPMT_DEFL_HOMING, GPMT_DEFL_LIFE, GPMT_SOUNDS, GPMT_SND_LOCK, GPMT_SND_FIRE,
+       GPMT_SND_BOOM, GPMT_SND_FLIGHT, GPMT_COUNT };
+double GPMissileTuneGet(int key);
+const char* GPMissileTuneSet(int key, double v);
+// Missing-key defaults of those keys, in one place: the gpig_missile.cpp ini reader, gpig_settings.cpp kDefaults and the
+// commented lines in the sample gforce_fix.ini.
+static const int kDefMissileLockImmune = 1, kDefMissileDeflectBounces = 3, kDefMissileSounds = GPMSND_GRAFT;
+static const float kDefMissileDeflectHoming = 1.0f, kDefMissileDeflectLife = 3.0f;
+static const DWORD kDefMissileSoundLock = 0x2D700048, kDefMissileSoundFire = 0x2D700040, kDefMissileSoundBoom = 0x2D700294,
+                   kDefMissileSoundFlight = 0;
+
+// ---- Missile sound graft (gpig_sndgraft.cpp): the RDV missile's four sfx added to the resident speech bank 0x2D500069 ----
+// GPSndGraftFrame runs in GPMissileFrame (Present, main thread, every flow): want = [Player] MissileSounds is graft. It starts
+// the source reader thread once, then installs (FrontEnd / Game / Pause flows), keeps or removes the graft by
+// compare-and-swap of the speech node's header pointer.
+void GPSndGraftFrame(bool want);
+bool GPSndGraftActive();                   // the graft is installed (as of the last GPSndGraftFrame)
+struct GPSndGraftView {
+    bool sigsOk, want, installed;
+    const char* state;                     // "off" / "reading" / "waiting" / "installed" / "removed" / "refused"
+    const char* srcState;                  // "idle" / "reading" / "ready" / "refused"
+    DWORD node, curHdr;                    // the speech node and its header in the last walk
+    DWORD origHdr, newHdr, origSize, newSize; int rows, builds; // the engine header copied / the grafted one (0 = none yet)
+    DWORD srcBank; int sfx, elements, waves; DWORD bytes, buf, bufBytes; // source: File_COM bank, sample buffer
+    char why[200];                         // reason of a refusal, or of a wait for the front end
+};
+void GPSndGraftGet(GPSndGraftView* v);     // main thread
+struct GPSndBankRow { DWORD node, bank, slot, state, base, hdr, dataSize, hdrSize; int sfx, voices; float gain; bool graft; };
+// The engine's sound bank list (reads only, main thread): rows in list order; returns the count, -1 = unreadable.
+int GPSndBanks(GPSndBankRow* rows, int max, DWORD* bm, int* enabled, int* active);
 
 // ---- v9.5 spcore begin ----
 // ---- Spawner (gpig_spawn.cpp; the generated gpig_spawntab.h is included by
@@ -739,6 +852,10 @@ const char* GPSpawnStatus();                                                    
 void GPSpawnFrame();                                  // GPDrainFrame (Present, main thread): level epoch, record validation
 void GPSpawnTick();                                   // TickBody after the drain (flow 3): jobs, record ops, own SEH frame
 void GPSpawnCancelAll(const char* why);               // Hook_Tick fault path: stop every job and record op (logged)
+// The spawner's engine raycast for other units (gpig_vr_fp.cpp eye casts): TICK only (main thread, flow 3). start4 = the
+// start point (w 1), disp4 = the displacement (w 0); hit3 = the hit point. 1 = hit, 0 = none, -1 = an exception inside the
+// engine's cast (caught there; the destructor runs), -2 = refused (GF_SPAWN_AIM: the raycast signatures).
+int GPEngineRaycast(const float* start4, const float* disp4, float* hit3);
 // UI (overlay frame)
 void GPSpawnDrawLevelSection();                       // Level tab: collapsing section "Spawner###lspawn"
 int GPSpawnDrawActionRows(const GPLock* lk);          // Target tab Actions table rows (PushID "spawn"): returns the row count

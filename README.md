@@ -75,4 +75,5 @@ Turning **MCP server** off in the menu disconnects the agent at once. Raw memory
 
 AGPL-3.0-or-later, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Anyone who shares a modified version, or runs one
 as an online service, has to publish its source under the same license, crediting the original GPigMAN by
-Knackrack615 (see NOTICE). Dear ImGui (`tools/d3d9proxy/imgui`) is MIT licensed, © Omar Cornut.
+Knackrack615 (see NOTICE). Dear ImGui (`tools/d3d9proxy/imgui`) is MIT licensed, © Omar Cornut. The OpenXR headers
+(`tools/d3d9proxy/openxr`) are used under the MIT License, © The Khronos Group Inc.

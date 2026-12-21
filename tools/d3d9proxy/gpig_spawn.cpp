@@ -572,6 +572,11 @@ static int SpRaycastSEH(const float* start4, const float* disp4, float* hit3) { 
     GameRayDtor(buf, 0);
     return r;
 }
+// The same raycast for other units (declaration and contract: gpig_internal.h); -2 = the raycast signatures refused
+int GPEngineRaycast(const float* start4, const float* disp4, float* hit3) {
+    if (!start4 || !disp4 || !hit3 || GetCurrentThreadId() != g_mainTid || !GPFeatureOk(GF_SPAWN_AIM)) return -2;
+    return SpRaycastSEH(start4, disp4, hit3);
+}
 
 static bool SpFloorNear(float x, float y, float z, float depth, float* fy) { return GPFloorProbe(x, y, z, depth, fy); }
 

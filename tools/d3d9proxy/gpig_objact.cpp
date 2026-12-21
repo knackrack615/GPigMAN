@@ -61,6 +61,9 @@
 #include <string.h>
 #include <math.h>
 
+int GPSehCapture(EXCEPTION_POINTERS* ep, DWORD* rec);        // gpig_core.cpp: __except filter, rec[4] = {code, address, kind, data}
+void GPSehDescribe(const DWORD* rec, char* buf, size_t cap); // gpig_core.cpp: "code 0x... at module+0x... (va)[, read of 0x...]"
+
 static_assert(kGPOCBuildTs == 0x4A27C5EFu, "gpig_objcat.h is for another exe build");
 static_assert(kGPOCGenVer >= 6u, "gpig_objcat.h gen ver 6 (row notes, slot-bit names, families, Dish effect labels, MO "
                                  "0x21 / 0x79 despawn wake labels) needed: re-run gen_objcat.py");
@@ -169,6 +172,8 @@ static bool ParentGateBad(DWORD t, int type) { // hard-block verdict class witho
 // Generated tables: lookups + runtime check (once, from CheckSignatures)
 // ============================================================================================
 static bool g_hOk[64], g_cOk[192];
+static bool g_csCodeOk = false; // OB_Cutscene readiness: the engine code whose layouts CsFactsOf reads matches (CsCodeOk)
+static bool CsCodeOk();
 static int g_hMO = -1, g_hSocket = -1, g_hCounter = -1;
 static_assert(sizeof(kGPOCHandlers) / sizeof(kGPOCHandlers[0]) <= 64 && sizeof(kGPOCClasses) / sizeof(kGPOCClasses[0]) <= 192,
               "raise g_hOk / g_cOk");
@@ -225,6 +230,9 @@ bool GPObjTablesOk(const char** why) {
         return false;
     }
     if (g_hMO < 0 || g_hSocket < 0) { *why = "gpig_objcat.h lacks the MO / socket handlers"; return false; }
+    g_csCodeOk = CsCodeOk();
+    if (!g_csCodeOk) GPLog("object tables: cutscene readiness code (0x479CE0 / 0x6128C7 / 0x4795E0 / 0x624803) MISMATCH: "
+                           "OB_Cutscene 0x00 / 0x22 / Wake starts are refused");
     if (cBad * 2 > kGPOCClassN) {
         _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d of %d classes do not match gpig_objcat.h", cBad, kGPOCClassN);
         *why = buf;
@@ -272,11 +280,238 @@ static bool DataNeedsConfirm(const GPOCSlotLabel* l, DWORD oldV, DWORD newV) {
 // Hard gates (design "Hard gate"): only sites where the engine itself would crash. One fact set per send target, read
 // from live memory (TICK) or in Gather (snapshot for the UI). Caller holds an SEH frame.
 // ============================================================================================
-struct GateFacts { bool noHandler, squadBad, sockSmall, player, wakeCrash; DWORD crashVA; };
+// ---- OB_Cutscene start readiness ----
+// Start path (VERIFIED in the memdump): vt[7] 0x435D00 calls vt[5] 0x43C300 for ids 0x00 / 0x22 at once (also asleep);
+// with no body, d1 bit19 / bit16 clear and no movie id in d10 (0x4210xxxx, low16 != 0) vt[5] calls vt[15] 0x43C5D0, which
+// builds the cutscene item and reads the cutscene data through 0x41ACB0 -> 0x625E0E -> XCutScene vt[6] 0x417900 ->
+// 0x63718A. No check on that path asks whether the data is resident. The engine's own resident test is the trigger
+// preloader's poll 0x479C90: entry +0x19 is set once the file resource (+0x10) and, for a named entry, the entry
+// resource (+0x14) report loaded (vt[1]); the loader 0x479950 releases +0x10 / +0x14 under its memory budget (0x4789E0)
+// and re-requests them asynchronously (0x478900, flag 1) without touching +0x19, and the poll skips entries with +0x19
+// set. So +0x19 alone does not say "loaded": CsFactsOf re-runs vt[1] of both resources itself (read-only copies of
+// 0x624803 / 0x6249F6 below). The trigger gets its preload object [t+0xA0] at creation (0x423862) unless gf bit 0x800 is
+// set; then only message 0x11E creates it (0x4218C1, nothing while +0xA0 exists). The file header the start path
+// dereferences is the handle object's +0x24 (IsLoaded 0x624803, handle lookup 0x6128C7).
+static const DWORD kCsVt7 = 0x00435D00;                          // OB_Cutscene / AI_Anchor vt[7]
+static const DWORD kPreloadVt = 0x006F9984;                      // trigger preload object (ctor 0x4795E0, 0x1C bytes)
+static const DWORD kResHandleN = 0x0090C474, kResHandleTab = 0x0090C478; // sorted {key, handle object} pairs (0x6128C7)
+static const DWORD kResFileVt = 0x00720D64, kResEntryVt = 0x00720DA4; // the two resource classes (vt[1] 0x624803 / 0x6249F6)
+enum { CS_READY = 1, CS_NOREQ, CS_EMPTY, CS_BADPRE, CS_NOOWN, CS_LOADING, CS_RELOADING, CS_RELEASED, CS_RESUNK, CS_NOHEADER, CS_UNVERIFIED };
+// The code whose layouts CsFactsOf / ResHandleObj read (unique in .text of the memdump): the poll's entry-flag tests
+// +0x1A / +0x19, the handle-table search (count 0x90C474, pairs 0x90C478), the preload object's vtable store, IsLoaded's
+// state +0x18 / header +0x24 test; plus every function the resource-loaded copies below replicate (each pattern unique
+// in .text) and the two vt[1] slots. Checked once from GPObjTablesOk (reads the exe image only).
+static bool CsHexAt(DWORD va, const char* hex) {
+    for (DWORD j = 0; hex[2 * j] && hex[2 * j + 1]; j++) {
+        unsigned v = 0;
+        for (int k = 0; k < 2; k++) {
+            const char c = hex[2 * j + k];
+            v = v * 16 + (unsigned)(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0);
+        }
+        if (Rb(va + j) != (BYTE)v) return false;
+    }
+    return true;
+}
+static bool CsCodeOk() {
+    static const struct { DWORD va; const char* hex; } kx[] = {
+        {0x0062468F, "ff7108e830e2feff85c05974048b4024c333c0c3"}, // file header of a resource ([res+8] key -> handle +0x24)
+        {0x006249F6, "568bf1e891fcffff85c074146a01ff76308bc8e8d0d0feff83f8030f94c05ec332c05ec3"}, // entry resource vt[1]
+        {0x00611ADE, "53578b7c240cf7c7000000ff8bd974116a108d43405057e8720f010083c40c8bf885ff75056a0358eb408d4b400fbf013bf856733257"
+                     "e89772e4ff8b700c85f67425807c2414007418807e1803751257568bcbe8daf6ffff84c075056a0258eb080fb64618eb0233c05e5f5bc20800"},
+        {0x00611210, "558bec518b450880781803894dfc740432c0eb505333db3858297404b001eb438b401483c0088b083bcb565774318d34013bf3742a"
+                     "66391e76258d7e020fb7073b450c74108b4dfc6a0150e87e08000083f80375130fb7064347473bd87cdeb0015f5e5bc9c2080032c0ebf5"},
+        {0x00622A6C, "538b5c24088bc325000000fff7d81bc08bcb40c1e91f0bc174098bc325ffffff00eb0383c8ff85c07c108b4c240c0fbf093bc17c7e83"
+                     "c8ff5bc38b44240c0fbf480285c97e10ff7424105053e80cfcffff83c40c5bc38b500485d2750433c0eb048d440204568d3488f7d983"
+                     "f903577e2d33ff498d4101eb173bc774313bd376068bc833c0eb058bf833c04003c103c7992bc2d1f88b14863bd375ddeb1333c085c9"
+                     "7e0a3b1c867408403bc17cf683c8ff5f5e5bc3"},
+        {0x006226C9, "558bec8b450c0fbf480283f9038b500456577e4185d2750433f6eb048d74020433ff498d4101eb183bc774463b550876068bc833c0eb"
+                     "058bf833c04003c103c7992bc2d1f88bd00faf55108b14323b550875d5eb2085d274048d54020433c085c97e0f8b75083b32740b0355"
+                     "10403bc17cf183c8ff5f5e5dc3"},
+        {0x00458DB0, "8b410485c0750e8b44240433c9c1e00403c1c204008d4c08048b442404c1e00403c1c20400"},
+        {0x00479D01, "8b063bc30f84da00000083f8ff0f84d1000000395e100f84c80000008b4e108b118b4204ffd084c00f84b6000000807e1800752883c8"
+                     "ff3946047505394608741b395e140f849a0000008b4e148b118b4204ffd084c00f8488000000"}, // the poll's vt[1] calls
+    };
+    for (size_t i = 0; i < sizeof(kx) / sizeof(kx[0]); i++) if (!CsHexAt(kx[i].va, kx[i].hex)) return false;
+    if (Rd(kResFileVt + 4) != 0x00624803 || Rd(kResEntryVt + 4) != 0x006249F6) return false;
+    static const struct { DWORD va; BYTE n; BYTE b[32]; } k[] = {
+        {0x00479CE0, 32, {0x8B, 0x47, 0x10, 0x80, 0x7C, 0x28, 0x1A, 0x00, 0x8D, 0x34, 0x28, 0x74, 0x0A, 0xC6, 0x44, 0x24,
+                          0x17, 0x01, 0xE9, 0xEE, 0x00, 0x00, 0x00, 0x80, 0x7E, 0x19, 0x00, 0x0F, 0x85, 0xE4, 0x00, 0x00}},
+        {0x006128C7, 23, {0x8B, 0x0D, 0x78, 0xC4, 0x90, 0x00, 0x85, 0xC9, 0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x57, 0x74,
+                          0x37, 0x8B, 0x35, 0x74, 0xC4, 0x90, 0x00}},
+        {0x004795E0, 10, {0x8B, 0xC1, 0x33, 0xC9, 0xC7, 0x00, 0x84, 0x99, 0x6F, 0x00}},
+        {0x00624803, 26, {0xFF, 0x71, 0x08, 0xE8, 0xBC, 0xE0, 0xFE, 0xFF, 0x85, 0xC0, 0x59, 0x74, 0x0E, 0x80, 0x78, 0x18,
+                          0x04, 0x74, 0x08, 0x83, 0x78, 0x24, 0x00, 0x0F, 0x95, 0xC0}},
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        for (BYTE j = 0; j < k[i].n; j++) if (Rb(k[i].va + j) != k[i].b[j]) return false;
+    return true;
+}
+static DWORD ResHandleObj(DWORD key) { // read-only replica of the table search in 0x6128C7; 0 = no handle (the engine would create one)
+    const DWORD n = Rd(kResHandleN), tab = Rd(kResHandleTab);
+    if (!tab || !n || n > 0x100000) return 0;
+    DWORD lo = 0, hi = n;
+    for (int guard = 0; lo < hi && guard < 32; guard++) {
+        const DWORD mid = lo + (hi - lo) / 2, k = Rd(tab + 8 * mid);
+        if (k == key) return Rd(tab + 8 * mid + 4);
+        if (k < key) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+
+// ---- read-only copies of the engine's resource-loaded tests (CsCodeOk compares every copied function byte for byte) ----
+// 0x6226C9 (stride 0x10) / the inline search at 0x622AD1 (stride 4): index of id among m sorted keys, -1 = absent.
+static int CsSearch(DWORD id, DWORD keys, int m, DWORD stride) {
+    if (!keys || m <= 0) return -1; // a zero base: the engine would read from address 0 + i * stride
+    if (m <= 3) {
+        for (int i = 0; i < m; i++) if (Rd(keys + stride * (DWORD)i) == id) return i;
+        return -1;
+    }
+    int lo = 0, hi = m - 1, a = m;
+    for (int guard = 0; guard < 64; guard++) {
+        const int mid = a / 2;
+        const DWORD k = Rd(keys + stride * (DWORD)mid);
+        if (k == id) return mid;
+        if (mid == lo) return -1;
+        if (k > id) { hi = mid; a = lo + hi; } else { lo = mid; a = 1 + hi + lo; }
+    }
+    return -1;
+}
+// 0x622A6C(id, tab = header + 0x40, 0x10): {+0 short count, +2 short n, +4 self-relative offset of the key table}
+static int CsEntryIndex(DWORD id, DWORD tab) {
+    if (!(id & 0xFF000000) || (id & 0x80000000)) { const int ix = (int)(id & 0xFFFFFF); return ix < (int)(short)Rw(tab) ? ix : -1; }
+    const int n = (int)(short)Rw(tab + 2);
+    const DWORD rel = Rd(tab + 4), base = rel ? tab + rel + 4 : 0;
+    if (!base) return -1;
+    if (n > 0) return CsSearch(id, base, n, 0x10);
+    return CsSearch(id, base + 4 * (DWORD)n, -n, 4); // n <= 0: the keys sit |n| dwords before the base (0x622AD2)
+}
+// 0x611ADE(header, id, 1): entry state, 3 = loaded; with state 3 the entry's dependencies must be loaded too (0x611210,
+// else 2). -1 = not decidable here (walk budget / depth spent, zero record offset): callers treat it as not loaded.
+static int CsEntryState(DWORD hdr, DWORD id, int depth, int* budget) {
+    if (--*budget < 0 || depth > 8) return -1;
+    const DWORD ix = (id & 0xFF000000) ? (DWORD)CsEntryIndex(id, hdr + 0x40) : id;
+    if (ix == 0) return 3;
+    if (ix >= (DWORD)(int)(short)Rw(hdr + 0x40)) return 0;
+    const DWORD rel = Rd(hdr + 0x44); // 0x458DB0: record = header + 0x40 + rel + 4 + ix * 0x10
+    if (!rel) return -1;
+    const DWORD e = Rd(hdr + 0x40 + rel + 4 + 0x10 * ix + 0xC);
+    if (!e) return 0;
+    const int st = Rb(e + 0x18);
+    if (st != 3 || Rb(e + 0x29)) return st;
+    const DWORD p = Rd(e + 0x14) + 8, c = Rd(p);
+    if (!c || !(c + p)) return 3;
+    const DWORD list = c + p, nd = Rw(list);
+    for (DWORD k = 0; k < nd; k++) {
+        const DWORD dep = Rw(list + 2 + 2 * k);
+        if (dep == ix) continue;
+        const int ds = CsEntryState(hdr, dep, depth + 1, budget);
+        if (ds < 0) return -1;
+        if (ds != 3) return 2;
+    }
+    return 3;
+}
+// vt[1] of a preload resource: 1 = loaded, 0 = not (yet), -1 = unknown class or not decidable.
+static int CsResLoaded(DWORD res, int* budget) {
+    const DWORD vt = Rd(res);
+    if (vt == kResFileVt) { // 0x624803: handle exists, state != 4, file header present
+        const DWORD h = ResHandleObj(Rd(res + 8));
+        return h && Rb(h + 0x18) != 4 && Rd(h + 0x24) ? 1 : 0;
+    }
+    if (vt == kResEntryVt) { // 0x6249F6: file header (0x62468F), then the entry state 3
+        const DWORD h = ResHandleObj(Rd(res + 8)), hdr = h ? Rd(h + 0x24) : 0;
+        if (!hdr) return 0;
+        const int st = CsEntryState(hdr, Rd(res + 0x30), 0, budget);
+        return st < 0 ? -1 : st == 3 ? 1 : 0;
+    }
+    return -1;
+}
+
+struct GateFacts {
+    bool noHandler, squadBad, sockSmall, player, wakeCrash; DWORD crashVA;
+    bool csClass, csStarts; BYTE csState, csDone, csTotal; DWORD csFile; // OB_Cutscene: vt[7] 0x435D00 class, start path builds the item, readiness
+};
+// Readiness of the data the start path reads (CS_READY = resident). Caller holds an SEH frame.
+static void CsFactsOf(DWORD t, int cls, GateFacts* f) {
+    if (cls < 0 || kGPOCClasses[cls].slot[0] != kCsVt7) return;
+    f->csClass = true;
+    if (!g_csCodeOk) { f->csState = CS_UNVERIFIED; } // csStarts below decides whether the gate applies
+    const DWORD d1 = Rd(t + 0x10), d10 = Rd(t + 0x34), entry = Rd(t + 0x120);
+    const bool movie = (d10 & 0xFFFF0000) == 0x42100000 && (d10 & 0xFFFF) != 0;
+    // d1 bit16 (set by the natural end 0x4184D1 and by a movie request): vt[5] skips the build; with d1 bit18 and bit0
+    // clear it clears bit16 (0x43C51E) and the next update of the woken trigger builds the item
+    const bool played = (d1 & 0x10000) != 0, rearms = played && !(d1 & 0x40000) && !(d1 & 1);
+    f->csStarts = Rd(t + 0xE8) == 0 && !(d1 & 0x80000) && (!played || rearms) && !movie && (entry & 0x7F000000) == 0x04000000;
+    if (f->csState == CS_UNVERIFIED) return;
+    const bool ownFile = (Rd(t + 0x108) & 0x2000000) != 0; // tf bit25: file t+0x11C (0x41ACBF), else the zone's file
+    const DWORD P = Rd(t + 0xA0);
+    if (!P) { f->csState = CS_NOREQ; return; }
+    if (Rd(P) != kPreloadVt) { f->csState = CS_BADPRE; return; }
+    const int n = (int)Rd(P + 0xC);
+    const DWORD arr = Rd(P + 0x10);
+    if (n <= 0) { f->csState = CS_EMPTY; return; }
+    if (n > 256 || !arr) { f->csState = CS_BADPRE; return; }
+    int own = -1, total = 0, done = 0, budget = 4096;
+    bool released = false, reloading = false, unknown = false;
+    for (int i = 0; i < n; i++) {
+        const DWORD e = arr + 0x1C * (DWORD)i;
+        if (Rb(e + 0x1A)) continue; // dropped entry (0x4788D6), skipped by the poll (0x479CE3)
+        total++;
+        if (own < 0 && Rd(e + 8) == entry && (!ownFile || Rd(e) == Rd(t + 0x11C))) own = i;
+        if (!Rb(e + 0x19)) continue; // the poll has not seen it loaded yet
+        // the poll's own test (0x479D14..0x479D57): vt[1] of +0x10, and of +0x14 for a named entry with +0x18 clear
+        const bool needEntry = !Rb(e + 0x18) && (Rd(e + 4) != 0xFFFFFFFF || Rd(e + 8) != 0xFFFFFFFF);
+        const DWORD r10 = Rd(e + 0x10), r14 = Rd(e + 0x14);
+        if (!r10 || (needEntry && !r14)) { released = true; continue; } // released by the budget (0x4789E0)
+        const int a = CsResLoaded(r10, &budget), b = needEntry ? CsResLoaded(r14, &budget) : 1;
+        if (a < 0 || b < 0) unknown = true;
+        else if (a && b) done++;
+        else reloading = true; // re-requested asynchronously (0x478900): +0x19 stays set while the load runs
+    }
+    f->csDone = (BYTE)(done > 255 ? 255 : done);
+    f->csTotal = (BYTE)(total > 255 ? 255 : total);
+    if (own < 0) { f->csState = CS_NOOWN; return; }
+    f->csFile = Rd(arr + 0x1C * (DWORD)own);
+    if (done < total) { f->csState = unknown ? CS_RESUNK : released ? CS_RELEASED : reloading ? CS_RELOADING : CS_LOADING; return; }
+    const DWORD h = ResHandleObj(f->csFile);
+    if (!h || Rb(h + 0x18) == 4 || !Rd(h + 0x24)) { f->csState = CS_NOHEADER; return; }
+    f->csState = CS_READY;
+}
+// Why the start would read data that is not resident (NULL = resident). Short texts: they end up in "BLOCKED: ..." lines.
+static const char* CsWhy(const GateFacts& f, char* buf, size_t cap) {
+    switch (f.csState) {
+    case CS_READY: return NULL;
+    case CS_NOREQ: return "data not requested (+0xA0 = 0): send Request assets (11E), wait for 'cutscene data: resident'";
+    case CS_EMPTY: return "preload list empty (no data file named): not checkable";
+    case CS_BADPRE: return "preload object +0xA0 unreadable: not checkable";
+    case CS_NOOWN: return "preload list lacks this cutscene's entry: not checkable";
+    case CS_LOADING:
+        _snprintf_s(buf, cap, _TRUNCATE, "data loading (%u/%u preload entries): wait for 'cutscene data: resident'", (unsigned)f.csDone, (unsigned)f.csTotal);
+        return buf;
+    case CS_RELOADING:
+        _snprintf_s(buf, cap, _TRUNCATE, "data reloading after a preloader budget release (%u/%u loaded): wait for 'cutscene data: resident'",
+                    (unsigned)f.csDone, (unsigned)f.csTotal);
+        return buf;
+    case CS_RESUNK:
+        _snprintf_s(buf, cap, _TRUNCATE, "load state of a preload resource not decidable (%u/%u loaded): not checkable", (unsigned)f.csDone, (unsigned)f.csTotal);
+        return buf;
+    case CS_RELEASED:
+        _snprintf_s(buf, cap, _TRUNCATE, "data released by the preloader budget (%u/%u): reloads near its zone; 11E does nothing while +0xA0 exists",
+                    (unsigned)f.csDone, (unsigned)f.csTotal);
+        return buf;
+    case CS_NOHEADER:
+        _snprintf_s(buf, cap, _TRUNCATE, "file 0x%08X header not resident: wait for 'cutscene data: resident'", f.csFile);
+        return buf;
+    case CS_UNVERIFIED: return "preloader / handle-table code differs from the known build: not checkable";
+    }
+    return "readiness unknown: not checkable";
+}
+static bool CsStartId(DWORD msg) { const DWORD id = msg & 0xFFFF; return id == 0x00 || id == 0x22; } // vt[7] 0x435D86: low16 only
+
 static void GateFactsOf(DWORD t, GateFacts* f) {
     memset(f, 0, sizeof(*f));
     const DWORD vt = Rd(t), item = Rd(t + 0xE8);
     const int ty = GPTrigTypeFromVt(vt), cls = ClassOfVt(vt);
+    CsFactsOf(t, cls, f);
     const DWORD h = item >= 0x10000 ? Rd(item + 0x144) : 0;
     f->noHandler = item && !h;                                                // 0x4215FE / 0x42175B / 0x42177C
     f->squadBad = GPIsMOType(ty) && ParentGateBad(t, ty);                     // 0x540070 result used unchecked / no parent (Zombie)
@@ -310,6 +545,12 @@ static const char* GateCheck(const GateFacts& f, DWORD msg) { // NULL = allowed
     }
     if (id == 0x116 && f.sockSmall) return "0x116 on a non-socket handler reads handler+0x5FC (0x438BCC)";
     if ((id == 0x21 || id == 0x79) && f.player) return "would delete the player body ([0x912AA4] / [0x9128DC])";
+    if (CsStartId(msg) && f.csStarts && f.csState != CS_READY) { // callers copy the text before the next GateCheck
+        static char s_cs[224];
+        char w[160];
+        _snprintf_s(s_cs, sizeof(s_cs), _TRUNCATE, "cutscene start would read missing data: %s", CsWhy(f, w, sizeof(w)));
+        return s_cs;
+    }
     return NULL;
 }
 // MO template (byte +0x144): 0x42FC3E walks the child list +0x8C for the first spawn controller 0x1F0000DE (array +0x13C)
@@ -334,8 +575,37 @@ static int CloneArray(DWORD t, DWORD* arr, int* total) { // clones to check (cap
     *total = n;
     return n > OS_MAXCLONE ? OS_MAXCLONE : n;
 }
+// ---- engine-abort latch (main thread) ----
+// An exception caught while engine code runs leaves that code cut off mid-way (locks, counters, half-built objects): the
+// latch then refuses every further engine send / object action of this file (GPObjSendNow, RunCore, the experimental
+// job) until the level reloads (GPObjAbortEpoch, every frame: map hash change or a loading / front-end flow).
+// g_chkDepth > 0 marks GPigMAN's own read-only gate checks: a fault there ran no engine code and does not latch.
+static bool g_abortOn = false;
+static DWORD g_abortMap = 0;
+static char g_abortWhat[160];
+static int g_chkDepth = 0;
+void GPObjAbortNote(const char* what) {
+    if (GetCurrentThreadId() != g_mainTid) return;
+    if (!g_abortOn) GPLogNow("engine sends and object actions refused until a level reload: %s", what);
+    g_abortOn = true;
+    g_abortMap = Rd(kMapHash);
+    strncpy_s(g_abortWhat, sizeof(g_abortWhat), what, _TRUNCATE);
+}
+void GPObjAbortEpoch(int flow) {
+    if (!g_abortOn || GetCurrentThreadId() != g_mainTid) return;
+    const bool loadFlow = flow == 1 || flow == 2 || flow == 0xA || flow == 0x10 || flow == 0x11 || flow == 0x16;
+    if (!loadFlow && Rd(kMapHash) == g_abortMap) return;
+    g_abortOn = false;
+    GPLogNow("engine sends and object actions allowed again (level reload seen: flow %d, map 0x%08X)", flow, Rd(kMapHash));
+}
+static const char* AbortWhy(char* buf, size_t cap) { // NULL = no abort latched
+    if (!g_abortOn) return NULL;
+    _snprintf_s(buf, cap, _TRUNCATE, "an engine call was aborted on this level (%s): reload the level", g_abortWhat);
+    return buf;
+}
+
 // The target itself, then every live clone the MO handler re-sends to. buf receives the clone wording.
-static const char* LiveGateAll(DWORD t, DWORD msg, char* buf, size_t cap) {
+static const char* LiveGateAllBody(DWORD t, DWORD msg, char* buf, size_t cap) {
     GateFacts f;
     GateFactsOf(t, &f);
     const char* g = GateCheck(f, msg);
@@ -354,6 +624,12 @@ static const char* LiveGateAll(DWORD t, DWORD msg, char* buf, size_t cap) {
         }
     }
     return NULL;
+}
+static const char* LiveGateAll(DWORD t, DWORD msg, char* buf, size_t cap) { // read-only: an exception inside skips the decrement
+    g_chkDepth++;                                                              // (the SEH handlers read and reset it)
+    const char* g = LiveGateAllBody(t, msg, buf, cap);
+    g_chkDepth--;
+    return g;
 }
 // Fire output 0x46FC90 / Broadcast 0x46D6D0: vt[7] on every link L0..L6 ([t+0x6C+4k], 0x420C80), dead bit only.
 static const char* LinksGate(DWORD t, DWORD msg, char* buf, size_t cap) {
@@ -619,7 +895,7 @@ struct OSnap {
     DWORD fam, st, gf, tf, last; BYTE b137, b144; DWORD d[16]; DWORD lp[8]; int li[8]; DWORD parent;
     float pos[3]; float dist; bool inRange; float rd2, rr; bool chainAwake; WORD sleeperIdx; int sleeperType;
     DWORD item, itemVt; bool body; WORD itemFlags; DWORD h, hVt, hSize; char hName[48]; bool isBS, isEnemy, playerBody;
-    DWORD visual, k124, k128; bool container;
+    DWORD visual, k124, k128, v120; bool container; // v120 = visual entry t+0x120
     int keySlot; DWORD key; bool keyValid; int stored;
     DWORD bs494, bs420, bs4A0, cue[10], loopType[4], loopMsg[4];
     DWORD s; bool scriptLive, hasScriptFlag, blobOk; DWORD blob; int gsIdx;
@@ -786,7 +1062,7 @@ static void Gather(OSnap* o, const GPLock* lk) { // caller holds an SEH frame
     for (int k = 0; k < 16; k++) o->d[k] = Rd(t + 0x0C + 4 * k);
     for (int k = 0; k < 8; k++) { o->li[k] = (int)Rd(t + 0x4C + 4 * k); o->lp[k] = Rd(t + 0x6C + 4 * k); }
     o->parent = Rd(t + 0x94);
-    o->visual = Rd(t + 0x11C); o->k124 = Rd(t + 0x124); o->k128 = Rd(t + 0x128);
+    o->visual = Rd(t + 0x11C); o->k124 = Rd(t + 0x124); o->k128 = Rd(t + 0x128); o->v120 = Rd(t + 0x120);
     o->container = o->visual == kVisContainer;
     // in range: first test of 0x4219F0 (dist^2 from t+0xA4 to [0x91256C] vs t+0xF4), readout only
     const float dx = Rf(t + 0xA4) - Rf(kRangeOrigin), dy = Rf(t + 0xA8) - Rf(kRangeOrigin + 4), dz = Rf(t + 0xAC) - Rf(kRangeOrigin + 8);
@@ -1116,6 +1392,7 @@ static int BlobLookupSEH(const GPObjRef& r, DWORD* out) { // TICK only: 0x60D05B
 static bool XActive();   // v1.4 experimental job (defined after GPObjRunOp)
 static void XStepSEH();
 static void XStop();
+static void XStopAbort(); // the engine-abort latch is on: end the job without another step
 
 void GPObjTickBegin() { g_tickSerial++; }
 
@@ -1139,7 +1416,7 @@ void GPObjTick() {
         DWORD b = 0;
         if (BlobLookupSEH(w, &b) >= 0) { g_blobRef = w; g_blobPtr = b; g_blobDone = true; }
     }
-    if (XActive()) XStepSEH(); // v1.4 experimental Revive / Respawn job: one step per tick (own SEH frame)
+    if (XActive()) { if (g_abortOn) XStopAbort(); else XStepSEH(); } // v1.4 experimental Revive / Respawn job: one step per tick (own SEH frame)
 }
 
 void GPObjCancelAll() {
@@ -1227,14 +1504,21 @@ static void NoteSend(DWORD t, DWORD msg, int r) {
 }
 static const char* RText(int r) { return r == 1 ? "1 sleep" : r == 2 ? "2 wake" : r == 3 ? "3 handled" : "other"; }
 
+static DWORD g_runSeh[4]; // main thread: the record of the last RunCoreSEH / GPObjSendNow / XStepSEH abort (GPSehCapture)
+
 // v1.4 stun fix: the OOP_SEND path for gpig_enemy.cpp (TICK only): same hard gates (target + live clones), one message
-// per trigger per tick, no send while the onmessage proc has a thread, exact SendMessage 0x46D660 copy. 0 = sent.
+// per trigger per tick, no send while the onmessage proc has a thread, exact SendMessage 0x46D660 copy. 0 = sent, 1 = not
+// sent (refused / deferred; *why says which), 3 = the engine call raised an exception and was cut off mid-way: not
+// recovered, and every further send is refused until a level reload (GPObjAbortNote).
 int GPObjSendNow(DWORD t, DWORD msg, int* r, const char** why) {
     static char buf[224];
     *r = 0;
     *why = "";
     if (GetCurrentThreadId() != g_mainTid) { *why = "not on the main thread"; return 1; }
     if (!GPFeatureOk(GF_OBJ_MSGS)) { _snprintf_s(buf, sizeof(buf), _TRUNCATE, "messages refused: %s", GPFeatureWhy(GF_OBJ_MSGS)); *why = buf; return 1; }
+    char ab[200];
+    if (AbortWhy(ab, sizeof(ab))) { _snprintf_s(buf, sizeof(buf), _TRUNCATE, "refused: %s", ab); *why = buf; return 1; }
+    g_chkDepth = 0;
     __try {
         char gb[200];
         const char* g = LiveGateAll(t, msg, gb, sizeof(gb));
@@ -1248,9 +1532,20 @@ int GPObjSendNow(DWORD t, DWORD msg, int* r, const char** why) {
         MsgTake(t);
         NoteSend(t, msg, *r);
         return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *why = "exception while sending";
-        return 1;
+    } __except (GPSehCapture(GetExceptionInformation(), g_runSeh)) {
+        const bool own = g_chkDepth > 0;
+        g_chkDepth = 0;
+        char ex[160];
+        GPSehDescribe(g_runSeh, ex, sizeof(ex));
+        if (own) {
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "EXCEPTION in GPigMAN's own read-only checks (%s), no engine call in progress: nothing sent", ex);
+            *why = buf;
+            return 1;
+        }
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "EXCEPTION while sending, aborted mid-call, not recovered (%s): reload the level", ex);
+        GPObjAbortNote(buf);
+        *why = buf;
+        return 3;
     }
 }
 
@@ -1466,7 +1761,21 @@ static int RunCore(const GPObjReq& q, char* out, size_t cap) { // 0 done / refus
         _snprintf_s(out, cap, _TRUNCATE, "key d%d 0x%08X stored %d -> %d", ks, key, cur, ObjStateRead(key));
         return 0;
     }
-    case OOP_WAKE: GameActivate((void*)kEnv, 0, (void*)t); strcpy_s(out, cap, "Activate 0x46D610"); return 0;
+    case OOP_WAKE: {
+        // an awake OB_Cutscene runs vt[5] in every update: waking a bodyless one starts it (the same item build as 0x22)
+        GateFacts f;
+        g_chkDepth++;
+        GateFactsOf(t, &f);
+        g_chkDepth--;
+        char w[160];
+        if (f.csStarts && !(Rd(t + 0x110) & 1) && f.csState != CS_READY) {
+            _snprintf_s(out, cap, _TRUNCATE, "BLOCKED: Wake starts this cutscene, which would read missing data: %s", CsWhy(f, w, sizeof(w)));
+            return 0;
+        }
+        GameActivate((void*)kEnv, 0, (void*)t);
+        strcpy_s(out, cap, "Activate 0x46D610");
+        return 0;
+    }
     case OOP_SLEEP: GameDeactivate((void*)kEnv, 0, (void*)t); strcpy_s(out, cap, "Deactivate 0x46D5E0"); return 0;
     case OOP_RESTART_SCRIPT: {
         if (!(Rd(t + 0x108) & 0x4000000)) { strcpy_s(out, cap, "refused: no gamescript (tf bit26 clear)"); return 0; }
@@ -1552,10 +1861,22 @@ static int ReadWSEH(const GPObjRef& r, WState* w) { // 1 = read
 }
 
 static int RunCoreSEH(const GPObjReq& q, char* out, size_t cap) {
+    char ab[200];
+    if (AbortWhy(ab, sizeof(ab))) { _snprintf_s(out, cap, _TRUNCATE, "refused: %s", ab); return 0; }
+    g_chkDepth = 0;
     __try {
         return RunCore(q, out, cap);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        strcpy_s(out, cap, "raised an exception and was aborted");
+    } __except (GPSehCapture(GetExceptionInformation(), g_runSeh)) {
+        const bool own = g_chkDepth > 0;
+        g_chkDepth = 0;
+        char ex[160];
+        GPSehDescribe(g_runSeh, ex, sizeof(ex));
+        if (own) {
+            _snprintf_s(out, cap, _TRUNCATE, "EXCEPTION in GPigMAN's own read-only checks (%s), no engine call in progress: aborted before sending", ex);
+            return 0;
+        }
+        _snprintf_s(out, cap, _TRUNCATE, "EXCEPTION, aborted mid-call, not recovered (%s): reload the level", ex);
+        GPObjAbortNote(out);
         return 0;
     }
 }
@@ -1950,13 +2271,21 @@ static void XStep() { // caller holds SEH; TICK body after the drain (GPObjTick)
 }
 
 static void XStepSEH() {
+    g_chkDepth = 0;
     __try {
         XStep();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (GPSehCapture(GetExceptionInformation(), g_runSeh)) {
         XRecordEnd("aborted: exception"); // v9.5 F12
         g_xj.active = false;
-        OLog("x#%d %s #%u raised an exception in phase %s and was aborted", g_xj.serial, g_xj.what, (unsigned)g_xj.q.ref.idx,
-             XPhaseName(g_xj.phase));
+        char ex[160], b[240];
+        GPSehDescribe(g_runSeh, ex, sizeof(ex));
+        const bool own = g_chkDepth > 0;
+        g_chkDepth = 0;
+        _snprintf_s(b, sizeof(b), _TRUNCATE, "x#%d %s #%u raised an exception in phase %s and was aborted (%s)%s", g_xj.serial, g_xj.what,
+                    (unsigned)g_xj.q.ref.idx, XPhaseName(g_xj.phase), ex,
+                    own ? ": in GPigMAN's own read-only checks, no engine call in progress" : ": not recovered, reload the level");
+        OLog("%s", b);
+        if (!own) GPObjAbortNote(b);
         XStranded();
         GPLogFlush();
     }
@@ -2058,6 +2387,13 @@ void GPObjLogAudit(const char* fmt, ...) {
 // ---- v9.5 misc end ----
 
 static bool XActive() { return g_xj.active; }
+static void XStopAbort() {
+    if (!g_xj.active) return;
+    XStranded();
+    XRecordEnd("stopped: an engine call was aborted on this level");
+    g_xj.active = false;
+    OLog("x#%d %s #%u stopped: an engine call was aborted on this level (reload the level)", g_xj.serial, g_xj.what, (unsigned)g_xj.q.ref.idx);
+}
 static void XStop() { if (g_xj.active) { XStranded(); XRecordEnd("stopped: the TICK body raised an exception"); } g_xj.active = false; } // v1.6: the stranded note on the fault path too; v9.5 F12: the result
 
 // ============================================================================================
@@ -2085,7 +2421,8 @@ static const char* PredR(BYTE m) {
 // Snapshot copy of LiveGateAll (same GateFactsOf / GateCheck; UI disables, the TICK re-checks from live memory).
 static bool IsTemplateMO(const OSnap& o) { return o.b144 && ClassHasHandler(o.cls, g_hMO); } // 0x42FC34
 static const char* SnapGate(const OSnap& o, DWORD msg, char* buf, size_t cap) {
-    if (o.gatesErr && GatedId(msg)) { strcpy_s(buf, cap, "hard-gate facts unreadable this frame (exception)"); return buf; }
+    if (AbortWhy(buf, cap)) return buf;
+    if (o.gatesErr && (GatedId(msg) || (CsStartId(msg) && o.cls >= 0 && kGPOCClasses[o.cls].slot[0] == kCsVt7))) { strcpy_s(buf, cap, "hard-gate facts unreadable this frame (exception)"); return buf; }
     const char* g = GateCheck(o.gSelf, msg);
     if (g) { _snprintf_s(buf, cap, _TRUNCATE, "hard-blocked: %s", g); return buf; }
     if (o.clonesUnchecked && GatedId(msg)) { _snprintf_s(buf, cap, _TRUNCATE, "hard-blocked: template with %d clones (too many to check)", o.nClones); return buf; }
@@ -2345,6 +2682,27 @@ static int SlotBitsText(int cls, int type, const DWORD* d, bool stateOnly, char*
     return out;
 }
 
+// OB_Cutscene / AI_Anchor (vt[7] 0x435D00): residency of the data the start path reads and what 22 / 00 / Wake do with it.
+// The same facts gate those sends in the TICK (GateCheck) and the Wake button (RunCore OOP_WAKE).
+static void DrawCutsceneLine(const OSnap& o) {
+    const GateFacts& f = o.gSelf;
+    char w[160], b[320];
+    size_t n = 0;
+    b[0] = 0;
+    if (o.gatesErr) Cat(b, sizeof(b), &n, "cutscene data: unreadable this frame");
+    else if (f.csState == CS_READY) Cat(b, sizeof(b), &n, "cutscene data: resident (%u/%u preload entries, file 0x%08X)", (unsigned)f.csDone, (unsigned)f.csTotal, f.csFile);
+    else Cat(b, sizeof(b), &n, "cutscene data: %s", CsWhy(f, w, sizeof(w)));
+    if (o.gf & 0x800) Cat(b, sizeof(b), &n, " | gf 0x800: no preload at level start (0x423862)");
+    const DWORD d1 = o.d[1];
+    if (o.item) Cat(b, sizeof(b), &n, " | running (body): 22 / 00 update it, 9C fast-forwards it, Disable (21) ends it");
+    else if (f.csStarts) Cat(b, sizeof(b), &n, " | 22 / 00 / Wake start it%s", f.csState == CS_READY ? "" : " (blocked until resident)");
+    else if (d1 & 0x80000) Cat(b, sizeof(b), &n, " | d1 bit19: vt[5] takes the camera branch, no cutscene item");
+    else if ((o.d[10] & 0xFFFF0000) == 0x42100000 && (o.d[10] & 0xFFFF)) Cat(b, sizeof(b), &n, " | movie id d10 0x%08X: 22 requests the movie, no cutscene item", o.d[10]);
+    else if (d1 & 0x10000) Cat(b, sizeof(b), &n, " | played (d1 bit16, kept: d1 bit18 or bit0 set): 22 / 00 do not start it");
+    else Cat(b, sizeof(b), &n, " | visual 0x%08X is not a cutscene entry: no item", o.v120);
+    ImGui::TextColored(o.gatesErr ? kDim : f.csState == CS_READY ? kGood : f.csStarts ? kWarn : kDim, "%s", b);
+}
+
 static void DrawStateLine(const OSnap& o) {
     char b[320];
     size_t n = 0;
@@ -2360,6 +2718,7 @@ static void DrawStateLine(const OSnap& o) {
     if (o.container) Cat(b, sizeof(b), &n, " | %s", o.b137 ? "opened (label != 0)" : "not opened");
     if (o.keyValid) Cat(b, sizeof(b), &n, " | key 0x%08X = %d", o.key, o.stored);
     ImGui::TextColored((o.st & 2) ? kDim : (o.gf & 1) ? kWarn : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", b);
+    if (o.gSelf.csClass) DrawCutsceneLine(o);
 }
 
 // ---- Actions (quick rows) helpers ----
@@ -2972,8 +3331,11 @@ static void DrawLifecycle(const OSnap& o) {
     struct LB { int act, op; const char* name; const char* why; };
     char fg[220];
     _snprintf_s(fg, sizeof(fg), _TRUNCATE, "%s%s", o.fireGate[0] ? "hard-blocked: d15 to " : "", o.fireGate);
+    char csw[224] = "", csb[160];
+    if (o.gSelf.csStarts && !(o.st & 1) && o.gSelf.csState != CS_READY) // an awake OB_Cutscene runs vt[5]: Wake starts it (TICK re-checks)
+        _snprintf_s(csw, sizeof(csw), _TRUNCATE, "hard-blocked: Wake starts this cutscene, which would read missing data: %s", CsWhy(o.gSelf, csb, sizeof(csb)));
     const LB b[] = {
-        {GPLA_WAKE, OOP_WAKE, "Wake", lw[0] ? lw : dead},
+        {GPLA_WAKE, OOP_WAKE, "Wake", lw[0] ? lw : dead[0] ? dead : csw},
         {GPLA_SLEEP, OOP_SLEEP, "Sleep", lw[0] ? lw : dead},
         {GPLA_RESTART, OOP_RESTART_SCRIPT, "Restart script", lw[0] ? lw : !o.hasScriptFlag ? "no gamescript (tf bit26)" : !(o.st & 1) ? "asleep (Wake runs oncreate)" : dead},
         {GPLA_FIRE, OOP_FIRE, "Fire output", lw[0] ? lw : dead[0] ? dead : fg},

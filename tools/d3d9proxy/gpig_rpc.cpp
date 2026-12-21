@@ -15,7 +15,8 @@
 //     deadlines, the bridge auto-start (job object, KILL_ON_JOB_CLOSE). Never touches D3D, ImGui or the GPReq queue.
 //   * main thread, Present hook (GPRpcPresent): every engine read (READ rows), every action's validation + enqueue
 //     (ACT rows -> GPQueue / GPQueueEnemy / GPQueueObj / gpig_player.cpp request slots, i.e. the overlay's own TICK path
-//     and gates), mem.write, tap install/remove, events and the mode/death/spawn watcher. GPRpcCapturePresent: frame.capture.
+//     and gates), mem.write, tap install/remove, events and the mode/death/spawn watcher. GPRpcCapturePresent:
+//     frame.capture and vr.capture.
 //   * main thread, TICK (gpig_core.cpp Drain): GPRpcClaim / GPRpcOnReqDone around requests that carry an rpc serial.
 // A call is never reported "timed out" if it ran: only the waiting states (QUEUED, WAIT_TICK, WAIT_FRAMES) can be
 // cancelled, and the main thread claims a call with a CAS before running it (D5).
@@ -23,6 +24,7 @@
 // thread) and appears in the Action log + the event stream; client text is only ever a %s argument.
 // imgui/ is vendored and untouched; this TU uses the public ImGui API only (badge + Settings status lines).
 #include "gpig_rpc.h"
+#include "gpig_vr.h" // vr.status (VrSnapshot of g_vr; read-only)
 #include "gpigman.h"
 #include "gpig_sigs.h"
 #include "gpig_imgui.h"
@@ -537,7 +539,7 @@ struct GPRpcCall {
     JDoc doc; int params;                  // request (immutable after the pipe thread parsed it)
     JW res;                                // result object (written by the handler's thread while it owns the call)
     int err; char msg[200]; JW data;       // error: code, message, data object
-    BYTE* bin; DWORD binLen;               // binary payload (frame.capture), freed with the slot
+    BYTE* bin; DWORD binLen;               // binary payload (frame.capture / vr.capture), freed with the slot
     char cap[kCapLines][kCapLen]; int ncap; // main-thread log lines captured while the call ran (claim .. done)
     int outCode; char outText[200]; bool outSet; // central refusal points (GPRpcSetOutcome)
     int stage; DWORD sx[8]; float fx[8];   // handler scratch for multi-step calls
@@ -2062,6 +2064,898 @@ static int H_Status(GPRpcCall* c) {
     JwEnd(w);
     return 0;
 }
+
+// ============================================================================================
+// [VR] vr.status (pipe thread, read-only): one VrSnapshot copy of g_vr (gpig_vr.h), then JSON. Size switches, the probe and
+// stereo on / off are user-only (overlay Settings > VR); the only g_vr writes of a method are settings.set on the [VR]
+// stereo tuning rows of the assistant allowlist (gpig_settings.cpp kMcpRows). vr.capture (below frame.capture) reads the
+// eye texture. Text fields of the copy are read with their array bound.
+// ============================================================================================
+static void VrJsStr(JW* w, const char* k, const char* s, size_t cap) { JwKey(w, k); JwStrN(w, s, (int)strnlen(s, cap)); }
+#define VR_JS(w, k, field) VrJsStr((w), (k), (field), sizeof(field))
+static void VrJsLuid(JW* w, const char* k, const LUID& l, bool ok) {
+    if (ok) JwFmt(w, k, "%08X:%08X", (unsigned)l.HighPart, (unsigned)l.LowPart);
+    else { JwKey(w, k); JwNull(w); }
+}
+static void VrJsVer(JW* w, const char* k, unsigned long long v) { // XrVersion: major 16 / minor 16 / patch 32 bits
+    JwFmt(w, k, "%u.%u.%u", (unsigned)((v >> 48) & 0xFFFF), (unsigned)((v >> 32) & 0xFFFF), (unsigned)(v & 0xFFFFFFFFull));
+}
+static void VrJsSizeText(JW* w, const char* k, int code, bool resolutionKey) {
+    char t[24];
+    VrSizeText(code, resolutionKey, t, sizeof(t));
+    JwKS(w, k, t);
+}
+static void VrJsPath(JW* w, const char* k, const wchar_t* s, size_t cap) { // UTF-8 copy of a wide path
+    char b[MAX_PATH * 3 + 4];
+    const int n = (int)wcsnlen(s, cap);
+    const int m = n ? WideCharToMultiByte(CP_UTF8, 0, s, n, b, (int)sizeof(b) - 1, NULL, NULL) : 0;
+    b[m > 0 ? m : 0] = 0;
+    JwKS(w, k, b);
+}
+static void VrJsVa(JW* w, const VrVaSample& v, DWORD now) { // value only: the caller wrote the key or is in an array
+    if (!v.tick) { JwNull(w); return; }
+    JwObj(w);
+    VR_JS(w, "why", v.why);
+    JwKI(w, "msAgo", (long long)(DWORD)(now - v.tick));
+    JwKI(w, "freeMB", v.freeMB); JwKI(w, "largestMB", v.largestMB); JwKI(w, "freeRegions", v.freeRegions);
+    JwKI(w, "commitMB", v.commitMB); JwKI(w, "reserveMB", v.reserveMB);
+    JwEnd(w);
+}
+static void VrJsConfig(JW* w, const VrConfig& c) {
+    JwObj(w);
+    JwKS(w, "mode", VrModeName(c.mode));
+    JwKS(w, "backend", VrBackendName(c.backend));
+    JwKS(w, "loader", VrLoaderName(c.loader));
+    JwKS(w, "runtime", VrRuntimeSelName(c.runtime));
+    VrJsPath(w, "runtimePath", c.runtimePath, MAX_PATH);
+    JwKB(w, "probeSecondRuntime", c.probeSecond != 0);
+    JwKB(w, "forceWindowed", c.forceWindowed != 0);
+    VrJsSizeText(w, "resolution", c.resolution, true);
+    JwKF(w, "renderScale", c.renderScale100 / 100.0);
+    VrJsSizeText(w, "mirrorWindow", c.mirror, false);
+    JwKI(w, "log", c.log);
+    JwKB(w, "stereo", c.stereo != 0);
+    JwKS(w, "mirrorMode", VrMirrorModeName(c.mirrorMode));
+    JwKI(w, "mirrorFps", c.mirrorFps);
+    JwKey(w, "testFov"); JwObj(w);
+    JwKF(w, "left", c.testFovDeg[VRFOV_LEFT]); JwKF(w, "right", c.testFovDeg[VRFOV_RIGHT]);
+    JwKF(w, "up", c.testFovDeg[VRFOV_UP]); JwKF(w, "down", c.testFovDeg[VRFOV_DOWN]);
+    JwEnd(w);
+    JwKF(w, "testIpdMm", c.testIpdMm);
+    JwKF(w, "cullMarginDeg", c.cullMarginDeg);
+    JwKS(w, "noiseInVR", VrNoiseName(c.noise));
+    JwKB(w, "glowEyeFix", c.glowFix != 0);
+    JwKB(w, "polyEyeFix", c.polyFix != 0);
+    JwKB(w, "refractEyeFix", c.refrFix != 0);
+    JwKS(w, "flaresInVR", VrFlaresName(c.flares));
+    JwKF(w, "flareAlphaVR", c.flareAlpha);
+    JwKB(w, "projEyeFix", c.projFix != 0);
+    JwKB(w, "fadeEyeFix", c.fadeFix != 0);
+    JwKF(w, "worldScale", c.worldScale);
+    JwKB(w, "followRuntimeResolution", c.followRuntimeRes != 0);
+    JwKB(w, "allowAboveRuntimeMax", c.allowAboveMax != 0);
+    JwKS(w, "space", VrSpaceSelName(c.space));
+    JwKS(w, "moochSteer", VrMoochSteerName(c.moochSteer));
+    JwKS(w, "moochView", VrMoochViewName(c.moochView));
+    JwKS(w, "moochPitchShape", VrMoochShapeName(c.moochShape));
+    JwKF(w, "moochPitchDeadzoneDeg", c.moochPitchDzDeg);
+    JwKF(w, "moochPitchGain", c.moochPitchGain);
+    JwKF(w, "moochMaxClimbDeg", c.moochMaxClimbDeg);
+    JwKB(w, "moochPitchEngage", c.moochEngage != 0);
+    JwKF(w, "moochPitchYawLimitDeg", c.moochYawLimitDeg);
+    JwKF(w, "moochYawDeadzoneDeg", c.moochYawDzDeg);
+    JwKF(w, "moochTurnGain", c.moochTurnGain);
+    JwKB(w, "moochSteerOnlyMoving", c.moochOnlyMoving != 0);
+    JwKF(w, "moochChaseDist", c.moochChaseDist);
+    JwKF(w, "moochChaseRaiseDeg", c.moochRaiseDeg);
+    JwKS(w, "moochChaseYaw", VrMoochChaseYawName(c.moochChaseYaw));
+    JwKF(w, "moochParallaxMaxDeg", c.moochParallaxDeg);
+    JwKF(w, "moochLeanMax", c.moochLeanMax);
+    JwKF(w, "moochLeanSettleSec", c.moochSettleSec);
+    JwKB(w, "firstPerson", c.firstPerson != 0);
+    JwKB(w, "fpUpright", c.fpUpright != 0);
+    JwKS(w, "fpStanceMethod", VrFpMethodName(c.fpMethod));
+    JwKS(w, "fpFoursMode", VrFpFoursModeName(c.fpFoursMode));
+    JwKF(w, "fpFoursAutoUpSec", c.fpAutoUpSec);
+    JwKS(w, "fpFoursStayStopped", VrFpStayStoppedName(c.fpStayStopped));
+    JwKB(w, "fpFoursClearOnBoost", c.fpClearOnBoost != 0);
+    JwKB(w, "fpPostBoostRun", c.fpPostBoostRun != 0);
+    JwKS(w, "fpEyeSource", VrFpEyeSourceName(c.fpEyeSource));
+    JwKF(w, "fpEyeHeight", c.fpEyeH);
+    JwKF(w, "fpFoursEyeHeight", c.fpFoursH);
+    JwKF(w, "fpEyeForward", c.fpEyeF);
+    JwKF(w, "fpFoursEyeForward", c.fpFoursF);
+    JwKF(w, "fpStanceEaseSec", c.fpEaseSec);
+    JwKF(w, "fpEyeSmoothSec", c.fpSmoothSec);
+    JwKF(w, "fpLeanMax", c.fpLeanMax);
+    JwKF(w, "fpLeanMaxUp", c.fpLeanUp);
+    JwKI(w, "fpBlinkMs", c.fpBlinkMs);
+    JwKF(w, "fpBlinkJump", c.fpBlinkJump);
+    JwKS(w, "fpMoveDir", VrFpMoveDirName(c.fpMoveDir));
+    JwKF(w, "fpTurnGain", c.fpTurnGain);
+    JwKF(w, "fpRigShrink", c.fpRigShrink);
+    JwKS(w, "fpHide", VrFpHideName(c.fpHide));
+    JwKF(w, "fpMoochHideDist", c.fpMoochHide);
+    JwKB(w, "fpStanceFlatTest", c.fpFlatTest != 0);
+    JwKS(w, "fpBody", VrBodyModeName(c.fpBody));
+    JwKF(w, "fpBodyEyeForward", c.fpBodyEyeF);
+    JwKS(w, "fpShadow", VrBodyShadowName(c.fpShadow));
+    JwKB(w, "fpBodyJetpack", c.fpBodyJetpack != 0);
+    JwKB(w, "fpBodyFlatTest", c.fpBodyFlat != 0);
+    JwKI(w, "fpBodyDebugMask", c.fpBodyDbgMask);
+    JwKI(w, "fpBodyDebugBone", c.fpBodyDbgBone);
+    char key[48];
+    GPHotkeyName(GPHotkeyGet(GPHK_VR_FOURS), key, sizeof(key));
+    JwKS(w, "foursKey", key);
+    JwEnd(w);
+}
+// stereo (g_vr.stereo, published by gpig_vr_render.cpp about once per second and at once on a state change)
+static void VrJsCheck(JW* w, const char* k, const VrProjCheck& q, bool asym) {
+    JwKey(w, k);
+    JwObj(w);
+    JwKB(w, "ran", q.ran); JwKB(w, "ok", q.ok); JwKI(w, "runs", q.runs);
+    if (asym) {
+        JwKF(w, "sep", q.sep); JwKF(w, "conv", q.conv);
+        if (q.conv > 0.0f) JwKF(w, "expectedSum", (double)q.sep / (double)q.conv);
+        else { JwKey(w, "expectedSum"); JwNull(w); }
+        JwKF(w, "tanL", q.tanL); JwKF(w, "tanR", q.tanR); JwKF(w, "sum", q.sum); JwKF(w, "roundTripErr", q.roundTripErr);
+    } else {
+        JwKF(w, "maxErrXY", q.maxErrXY); JwKF(w, "maxErrZ", q.maxErrZ);
+    }
+    VR_JS(w, "detail", q.detail);
+    JwEnd(w);
+}
+static void VrJsMatrix(JW* w, const char* k, const float* m) {
+    JwKey(w, k);
+    JwArr(w);
+    for (int i = 0; i < 16; i++) JwF(w, m[i]);
+    JwEndA(w);
+}
+static void VrJsStereo(JW* w, const GPVrState& s) {
+    static const char* const kState[] = {"off", "blocked", "armed"};
+    static const char* const kPatchId[VRRP_ALL] = {"R1", "R2", "R3", "R4", "R5", "R6", "R7"};
+    static const DWORD kPatchAddr[VRRP_ALL] = {0x00657BCF, 0x00657C53, 0x00657C97, 0x00657CB9, 0x00657C88, 0x0061085E,
+                                               0x0046C248};
+    static const char* const kPatchState[] = {"stock", "ours", "foreign"};
+    static const char* const kFixId[VRFS_N] = {"FL1"};
+    static const DWORD kFixAddr[VRFS_N] = {0x00666156};
+    const VrStereoStatus& t = s.stereo;
+    // the stereo state machine runs only in the Ex device's Present: Stereo=1 without the Ex device reads as blocked
+    const bool noEx = s.cfg.stereo && !s.d3d.exDevice && t.state != VRST_ARMED;
+    JwObj(w);
+    if (noEx) {
+        char why[160];
+        _snprintf_s(why, sizeof(why), _TRUNCATE, "no Ex device: %s", s.d3d.exWhy[0] ? s.d3d.exWhy : "not created");
+        JwKS(w, "state", "blocked");
+        VR_JS(w, "why", why);
+    } else {
+        JwKS(w, "state", t.state >= VRST_OFF && t.state <= VRST_ARMED ? kState[t.state] : "?");
+        VR_JS(w, "why", t.why);
+    }
+    JwKB(w, "latched", t.latched);
+    JwKI(w, "arms", t.arms); JwKI(w, "disarms", t.disarms);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", t.gateDone); JwKB(w, "ok", t.gate.ok); VR_JS(w, "why", t.gate.why);
+    // per-fix signature gates: a refused one turns off only its restore (stereo arms without it)
+    JwKey(w, "polyEyeFix"); JwObj(w); JwKB(w, "ok", t.polyGate.ok); VR_JS(w, "why", t.polyGate.why); JwEnd(w);
+    JwKey(w, "refractEyeFix"); JwObj(w); JwKB(w, "ok", t.refrGate.ok); VR_JS(w, "why", t.refrGate.why); JwEnd(w);
+    JwKey(w, "flareEyeFix"); JwObj(w); JwKB(w, "ok", t.flareGate.ok); VR_JS(w, "why", t.flareGate.why); JwEnd(w);
+    JwKey(w, "projEyeFix"); JwObj(w); JwKB(w, "ok", t.projGate.ok); VR_JS(w, "why", t.projGate.why); JwEnd(w);
+    JwKey(w, "fadeEyeFix"); JwObj(w); JwKB(w, "ok", t.fadeGate.ok); VR_JS(w, "why", t.fadeGate.why); JwEnd(w);
+    JwKey(w, "probes"); JwObj(w); JwKB(w, "ok", t.probeGate.ok); VR_JS(w, "why", t.probeGate.why); JwEnd(w);
+    JwEnd(w);
+    JwKey(w, "patches");
+    JwArr(w);
+    for (int i = 0; i < VRRP_ALL; i++) {
+        JwObj(w);
+        JwKS(w, "id", kPatchId[i]); JwKH(w, "addr", kPatchAddr[i]);
+        JwKS(w, "state", t.patch[i] <= VRPS_FOREIGN ? kPatchState[t.patch[i]] : "?");
+        JwEnd(w);
+    }
+    JwEndA(w);
+    // fix sites (own table; a refused or foreign one turns off only its fix): FL1 = FlareEyeFix
+    JwKey(w, "fixPatches");
+    JwArr(w);
+    for (int i = 0; i < VRFS_N; i++) {
+        JwObj(w);
+        JwKS(w, "id", kFixId[i]); JwKH(w, "addr", kFixAddr[i]);
+        JwKS(w, "state", t.fixPatch[i] <= VRPS_FOREIGN ? kPatchState[t.fixPatch[i]] : "?");
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwKey(w, "eye"); JwObj(w);
+    JwKB(w, "ok", t.eyeOk); JwKI(w, "w", t.eyeW); JwKI(w, "h", t.eyeH); JwKI(w, "fmt", t.eyeFmt); JwKH(w, "handle", t.eyeHandle);
+    JwKI(w, "gen", t.eyeGen); JwKH(w, "hr", (DWORD)t.eyeHr); JwKB(w, "conversionOk", t.convOk); JwKB(w, "conversionBackOk", t.convBackOk);
+    JwKB(w, "stretchFromTexture", t.stretchFromTex); JwKB(w, "stretchLinear", t.stretchLinear);
+    JwEnd(w);
+    JwKey(w, "backBuffer"); JwObj(w);
+    JwKI(w, "w", t.bbW); JwKI(w, "h", t.bbH); JwKI(w, "fmt", t.bbFmt); JwKB(w, "rt0IsBackBuffer", t.rtIsBb);
+    JwEnd(w);
+    JwKey(w, "frames"); JwObj(w);
+    JwKI(w, "loops", t.loops); JwKI(w, "fresh", t.fresh); JwKI(w, "stale", t.stale); JwKI(w, "copyFails", t.copyFails);
+    JwKI(w, "p1Calls", t.p1Calls); JwKI(w, "p1World", t.p1World); JwKI(w, "p1Early", t.p1Early); JwKI(w, "validStamp", t.validStamp);
+    JwKI(w, "childWindows", t.childWindows);
+    JwEnd(w);
+    JwKey(w, "projection"); JwObj(w);
+    JwKey(w, "fov"); JwObj(w);
+    JwKF(w, "left", t.fov[VRFOV_LEFT]); JwKF(w, "right", t.fov[VRFOV_RIGHT]); JwKF(w, "up", t.fov[VRFOV_UP]); JwKF(w, "down", t.fov[VRFOV_DOWN]);
+    JwEnd(w);
+    JwKF(w, "ipdMm", t.ipdMm); JwKF(w, "worldScale", t.worldScale); JwKF(w, "sep", t.sep);
+    if (t.sepSavedOk) JwKF(w, "sepSaved", t.sepSaved);
+    else { JwKey(w, "sepSaved"); JwNull(w); }
+    JwKF(w, "near", t.nearN); JwKF(w, "far", t.farF);
+    VrJsMatrix(w, "left", t.projL);
+    VrJsMatrix(w, "right", t.projR);
+    VrJsCheck(w, "selfTest", t.selfTest, false);
+    VrJsCheck(w, "asymmetry", t.asym, true);
+    JwEnd(w);
+    JwKey(w, "cull"); JwObj(w);
+    JwKB(w, "hook", t.cullHook); VR_JS(w, "why", t.cullWhy); JwKF(w, "inDeg", t.cullInDeg); JwKF(w, "outDeg", t.cullOutDeg);
+    JwKI(w, "calls", t.cullCalls); JwKF(w, "marginDeg", t.cullMarginDeg); JwKF(w, "aspect", t.cullAspect); JwKI(w, "cam6D", t.cullCam6D);
+    JwKB(w, "clamped", t.cullClamped);
+    JwEnd(w);
+    // R7 world pass (0x46C248, XGameWnd's world camera): passes, widened ones, fields changed during the build
+    JwKey(w, "pass"); JwObj(w);
+    JwKI(w, "calls", t.passCalls); JwKI(w, "widened", t.passWidened); JwKI(w, "changed", t.passChanged);
+    JwKH(w, "modeId", t.passModeId); JwKF(w, "inDeg", t.passInDeg); JwKF(w, "outDeg", t.passOutDeg);
+    JwEnd(w);
+    JwKey(w, "mirror"); JwObj(w);
+    JwKS(w, "mode", VrMirrorModeName(t.mirrorMode)); JwKI(w, "fps", t.mirrorFps);
+    JwKI(w, "presented", t.presented); JwKI(w, "skipped", t.skipped); JwKI(w, "menuForced", t.menuForced);
+    JwKI(w, "sizeForced", t.sizeForced); JwKI(w, "stateForced", t.stateForced); JwKI(w, "fenceWaits", t.fenceWaits);
+    JwKI(w, "fenceTimeouts", t.fenceTimeouts); JwKI(w, "composeFails", t.composeFails); JwKI(w, "composeStale", t.composeStale);
+    VR_JS(w, "why", t.mirrorWhy);
+    JwEnd(w);
+    const VrStereoTiming& m = t.timing;
+    JwKey(w, "timing"); JwObj(w);
+    JwKI(w, "frames", m.frames); JwKF(w, "tickHz", m.tickHz); JwKF(w, "presentHz", m.presentHz);
+    JwKey(w, "cpu"); JwObj(w);
+    JwKF(w, "queue", m.cpuQueueMs); JwKF(w, "eye2", m.cpuEye2Ms); JwKF(w, "seam", m.cpuSeamMs); JwKF(w, "eye1", m.cpuEye1Ms);
+    JwKF(w, "copy", m.cpuCopyMs);
+    JwEnd(w);
+    JwKey(w, "gpu"); JwObj(w);
+    JwKB(w, "ok", m.gpuOk); JwKF(w, "eye2", m.gpuEye2Ms); JwKF(w, "seam", m.gpuSeamMs); JwKF(w, "eye1", m.gpuEye1Ms);
+    JwKF(w, "copy", m.gpuCopyMs);
+    JwEnd(w);
+    JwEnd(w);
+    JwKey(w, "logs"); JwObj(w);
+    JwKI(w, "glowFrames", t.glowFrames); JwKI(w, "glowRestored", t.glowRestored); JwKI(w, "glowFlagAtSeam", t.glowFlagAtSeam);
+    JwKI(w, "glowMissed", t.glowMissed); JwKI(w, "noiseFrames", t.noiseFrames); JwKS(w, "noiseMode", VrNoiseName(t.noiseMode));
+    JwKI(w, "fadeFrames", t.fadeFrames); JwKI(w, "seamPointFilter", t.seamPointFilter);
+    JwKI(w, "polyFrames", t.polyFrames); JwKI(w, "polyRestored", t.polyRestored); JwKI(w, "polyMissed", t.polyMissed);
+    JwKI(w, "refrFrames", t.refrFrames); JwKI(w, "refrRestored", t.refrRestored);
+    // FlareEyeFix (FL1): mode as used, thunk calls, updates skipped (off), flares placed per eye, quads moved, loops,
+    // flares left as the engine drew them (mismatch / odd record / store full / no eye data), words not ours at a write
+    JwKey(w, "flare"); JwObj(w);
+    JwKS(w, "mode", VrFlaresName(t.flareMode)); JwKI(w, "calls", t.flareCalls); JwKI(w, "off", t.flareOff);
+    JwKI(w, "elems", t.flareElems); JwKI(w, "rects", t.flareRects); JwKI(w, "frames", t.flareFrames);
+    JwKI(w, "mismatch", t.flareMismatch); JwKI(w, "missed", t.flareMissed); JwKI(w, "oddRec", t.flareOddRec);
+    JwKI(w, "cap", t.flareCap); JwKI(w, "stale", t.flareStale);
+    JwEnd(w);
+    JwKI(w, "projFrames", t.projFrames); JwKI(w, "projRestored", t.projRestored);
+    JwKI(w, "fadeCleared", t.fadeCleared); JwKI(w, "noClearFrames", t.noClearFrames);
+    // probes (counters only): display batch pending at eye 2, other screen-locked 2D records, blur overlays
+    JwKI(w, "batchAtEye2", t.batchAtEye2); JwKI(w, "batchMax", t.batchMax);
+    JwKI(w, "twoDOther", t.twoDOther); JwKI(w, "twoDOtherMax", t.twoDOtherMax); JwKH(w, "twoDTypes", t.twoDTypes);
+    JwKI(w, "blurFrames", t.blurFrames); JwKI(w, "blurUvNonId", t.blurUvNonId);
+    JwKey(w, "filter");
+    if (t.filterOk) { JwArr(w); JwF(w, t.filter[0]); JwF(w, t.filter[1]); JwF(w, t.filter[2]); JwEndA(w); }
+    else JwNull(w);
+    JwEnd(w);
+    JwKB(w, "faulted", t.faulted);
+    VR_JS(w, "faultWhere", t.faultWhere);
+    JwEnd(w);
+}
+static void VrJsGates(JW* w, const GPVrState& s) {
+    static const char* const kName[VRG_COUNT] = {"EX", "LOCK", "SWITCH", "S7", "TICK"};
+    JwArr(w);
+    for (int g = 0; g < VRG_COUNT; g++) {
+        JwObj(w);
+        JwKS(w, "name", kName[g]);
+        JwKB(w, "ok", s.gate[g].ok);
+        if (!s.gate[g].ok) {
+            if (s.gate[g].why[0]) VR_JS(w, "why", s.gate[g].why);
+            else JwKS(w, "why", "not evaluated (no Direct3DCreate9 with [VR] Enabled=1 yet)");
+        }
+        JwEnd(w);
+    }
+    JwEndA(w);
+}
+static void VrJsPerKind(JW* w, const char* k, const DWORD* v) {
+    JwKey(w, k);
+    JwObj(w);
+    JwKI(w, "tex", v[VRCR_TEX]); JwKI(w, "vol", v[VRCR_VOL]); JwKI(w, "cube", v[VRCR_CUBE]); JwKI(w, "vb", v[VRCR_VB]);
+    JwKI(w, "ib", v[VRCR_IB]);
+    JwEnd(w);
+}
+static void VrJsPp(JW* w, const VrD3d9Status& d) {
+    const D3DPRESENT_PARAMETERS& p = d.ppAfterReset;
+    JwKey(w, "ppAfterReset");
+    JwObj(w);
+    JwKB(w, "valid", d.ppValid);
+    JwKH(w, "hr", (DWORD)d.lastResetHr);
+    JwKI(w, "w", p.BackBufferWidth); JwKI(w, "h", p.BackBufferHeight); JwKI(w, "fmt", (int)p.BackBufferFormat);
+    JwKI(w, "count", p.BackBufferCount); JwKI(w, "ms", (int)p.MultiSampleType); JwKI(w, "swap", (int)p.SwapEffect);
+    JwKI(w, "windowed", p.Windowed); JwKI(w, "ds", p.EnableAutoDepthStencil ? (int)p.AutoDepthStencilFormat : 0);
+    JwKH(w, "flags", p.Flags); JwKI(w, "refresh", p.FullScreen_RefreshRateInHz); JwKH(w, "interval", p.PresentationInterval);
+    JwEnd(w);
+}
+static void VrJsMode(JW* w, const char* k, const VrModeInfo& m) { // scan: 0 unknown, 1 progressive, 2 interlaced
+    JwKey(w, k);
+    if (!m.ok) { JwNull(w); return; }
+    JwObj(w);
+    JwKI(w, "w", m.w); JwKI(w, "h", m.h); JwKI(w, "refresh", m.refresh); JwKI(w, "fmt", m.fmt); JwKI(w, "scan", m.scan);
+    JwEnd(w);
+}
+static void VrJsShim(JW* w, const VrD3d9Status& d) {
+    JwKey(w, "shim");
+    JwObj(w);
+    JwKI(w, "staged", d.shimLocks); JwKI(w, "tight", d.shimTight); JwKI(w, "passThrough", d.shimPassThrough);
+    JwKI(w, "otherPitch", d.shimOtherPitch); JwKI(w, "overruns", d.shimOverruns);
+    JwKey(w, "pitches");
+    JwArr(w);
+    const int n = d.nPitches < 0 ? 0 : d.nPitches > VRPITCH_N ? VRPITCH_N : d.nPitches;
+    for (int i = 0; i < n; i++) {
+        const VrPitchPair& q = d.pitches[i];
+        JwObj(w);
+        JwKI(w, "fmt", q.fmt); JwKI(w, "w", q.w); JwKI(w, "tight", q.tight); JwKI(w, "real", q.real); JwKH(w, "ret", q.ret);
+        JwKB(w, "staged", q.staged);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwEnd(w);
+}
+static void VrJsD3d9(JW* w, const VrD3d9Status& d) {
+    static const char* const kKind[VRCR_N] = {"tex", "vol", "cube", "vb", "ib"};
+    JwObj(w);
+    JwKB(w, "exObject", d.exObject); JwKB(w, "exDevice", d.exDevice); JwKB(w, "deviceDead", d.deviceDead);
+    JwKB(w, "windowed", d.windowed); JwKB(w, "plainFallback", d.plainFallback);
+    VR_JS(w, "why", d.exWhy);
+    JwKI(w, "adapter", d.adapter); JwKI(w, "adapterCount", d.adapterCount);
+    VrJsLuid(w, "luid", d.luid, d.luidOk);
+    VR_JS(w, "adapterDesc", d.adapterDesc);
+    JwKI(w, "xdAdapter", d.xdAdapter); JwKI(w, "xdAdapterCount", d.xdAdapterCount); JwKB(w, "xdAdapterOk", d.xdAdapterOk);
+    JwKey(w, "caps"); JwObj(w); JwKB(w, "ok", d.capsOk); JwKI(w, "maxTextureWidth", d.capsMaxTexW);
+    JwKI(w, "maxTextureHeight", d.capsMaxTexH); JwEnd(w);
+    JwKI(w, "devTid", d.devTid); JwKI(w, "creates", d.creates); JwKI(w, "resets", d.resets);
+    JwKey(w, "bb"); JwObj(w); JwKI(w, "w", d.bbW); JwKI(w, "h", d.bbH); JwEnd(w);
+    VrJsPp(w, d);
+    JwKey(w, "fullscreen"); JwObj(w); // ForceWindowed=0: desktop mode, the mode passed to CreateDeviceEx / ResetEx
+    VrJsMode(w, "desktop", d.desktopMode); VrJsMode(w, "mode", d.fullscreenMode); JwKI(w, "attempt", d.fullscreenAttempt);
+    JwKI(w, "plainResets", d.fullscreenPlainResets); JwKI(w, "recoveries", d.fullscreenRecoveries);
+    VR_JS(w, "recoveryWait", d.fullscreenWait);
+    JwEnd(w);
+    JwKey(w, "present"); JwObj(w); JwKI(w, "count", d.presents); JwKI(w, "occluded", d.presentOccluded);
+    JwKI(w, "modeChanged", d.presentModeChanged); JwKI(w, "lost", d.presentLost); JwKI(w, "hung", d.presentHung);
+    JwKI(w, "removed", d.presentRemoved); JwEnd(w);
+    JwKey(w, "createCalls"); // per method: requested pool D(EFAULT), M(ANAGED), S(YSTEMMEM), X (SCRATCH)
+    JwObj(w);
+    for (int k = 0; k < VRCR_N; k++) {
+        JwKey(w, kKind[k]);
+        JwArr(w);
+        for (int p = 0; p < VRPOOL_N; p++) JwU(w, d.pools[k][p]);
+        JwEndA(w);
+    }
+    JwEnd(w);
+    VrJsPerKind(w, "remapped", d.remapped);
+    VrJsPerKind(w, "remapFailed", d.remapFailed);
+    JwKey(w, "foreignThread"); JwObj(w); JwKI(w, "count", d.foreignThread); JwKI(w, "lastTid", d.foreignTid); JwEnd(w);
+    JwKey(w, "managedSites");
+    JwArr(w);
+    const int n = d.nManagedSites < 0 ? 0 : d.nManagedSites > VRSITE_N ? VRSITE_N : d.nManagedSites;
+    for (int i = 0; i < n; i++) {
+        JwObj(w); JwKH(w, "ret", d.managedSites[i].ret); VR_JS(w, "module", d.managedSites[i].module); JwKI(w, "n", d.managedSites[i].n); JwEnd(w);
+    }
+    JwEndA(w);
+    VrJsShim(w, d);
+    JwEnd(w);
+}
+static void VrJsSize(JW* w, const VrSizeStatus& z, DWORD now) {
+    JwObj(w);
+    JwKB(w, "lock", z.lock); JwKI(w, "lockW", z.lockW); JwKI(w, "lockH", z.lockH);
+    JwKI(w, "gameW", z.gameW); JwKI(w, "gameH", z.gameH); JwKB(w, "gameXdSaved", z.gameXdSaved);
+    JwKS(w, "state", z.state == VRSW_WAITING ? "waiting" : z.state == VRSW_PENDING ? "pending" : "idle");
+    VR_JS(w, "waitWhy", z.waitWhy);
+    JwKI(w, "pendingPresents", z.pendingPresents);
+    JwKey(w, "req"); JwObj(w); JwKB(w, "lock", z.reqLock); JwKI(w, "w", z.reqW); JwKI(w, "h", z.reqH); JwEnd(w);
+    JwKI(w, "switches", z.switches); JwKI(w, "switchFails", z.switchFails);
+    JwKI(w, "msSinceSwitch", z.lastSwitchTick ? (long long)(DWORD)(now - z.lastSwitchTick) : -1);
+    JwKI(w, "fallbackLevel", z.fallbackLevel);
+    VR_JS(w, "lastResult", z.lastResult);
+    JwKey(w, "xd"); JwObj(w);
+    JwKB(w, "ok", z.xdOk); JwKI(w, "u04", z.xd04); JwKI(w, "u06", z.xd06); JwKI(w, "u0A", z.xd0A); JwKI(w, "u0C", z.xd0C);
+    JwKI(w, "d11A8", z.xd11A8); JwKI(w, "d11AC", z.xd11AC); JwKI(w, "d11D0", z.xd11D0); JwKI(w, "d11D4", z.xd11D4);
+    JwKF(w, "f1100", z.xd1100); JwKF(w, "f1104", z.xd1104); JwKI(w, "b90", z.xd90);
+    JwEnd(w);
+    JwKI(w, "s4Windows", z.s4Windows);
+    JwKey(w, "s7"); JwObj(w); JwKB(w, "on", z.s7On); JwKI(w, "blocked", z.s7Blocked);
+    JwKey(w, "lastPick"); JwObj(w); JwKI(w, "w", z.s7LastW); JwKI(w, "h", z.s7LastH); JwEnd(w);
+    JwEnd(w);
+    JwKey(w, "mirror"); JwObj(w); JwKB(w, "applied", z.mirrorApplied);
+    JwKey(w, "rect"); JwArr(w); JwInt(w, z.mirrorRect.left); JwInt(w, z.mirrorRect.top); JwInt(w, z.mirrorRect.right);
+    JwInt(w, z.mirrorRect.bottom); JwEndA(w);
+    JwEnd(w);
+    JwEnd(w);
+}
+static void VrJsVaRing(JW* w, const VrVaStatus& v, DWORD now) { // newest first
+    JwObj(w);
+    JwKey(w, "samples");
+    JwArr(w);
+    const UINT n = v.n < VRVA_N ? v.n : VRVA_N;
+    for (UINT i = 0; i < n; i++) VrJsVa(w, v.s[(v.n - 1 - i) % VRVA_N], now);
+    JwEndA(w);
+    JwEnd(w);
+}
+static void VrJsPass(JW* w, const VrProbePass& p, int idx) {
+    JwObj(w);
+    JwKI(w, "pass", idx);
+    JwKS(w, "sel", VrRuntimeSelName((UINT)p.sel));
+    VR_JS(w, "why", p.why);
+    VR_JS(w, "manifest", p.manifest);
+    VR_JS(w, "library", p.library);
+    JwKB(w, "pathCut", p.pathCut);
+    VR_JS(w, "manifestName", p.manifestName);
+    JwKB(w, "loaded", p.module != 0);
+    JwKI(w, "negotiate", p.negotiateResult);
+    JwKI(w, "interfaceVersion", p.interfaceVersion);
+    VrJsVer(w, "runtimeApi", p.runtimeApiVersion);
+    VrJsVer(w, "instanceApi", p.instanceApiVersion);
+    VR_JS(w, "runtimeName", p.runtimeName);
+    VrJsVer(w, "runtimeVersion", p.runtimeVersion);
+    JwKey(w, "extensions");
+    JwArr(w);
+    const int ne = p.nExt < 0 ? 0 : p.nExt > VRX_N ? VRX_N : p.nExt;
+    for (int i = 0; i < ne; i++) { JwObj(w); VR_JS(w, "name", p.ext[i]); JwKI(w, "version", p.extVer[i]); JwEnd(w); }
+    JwEndA(w);
+    JwKI(w, "extensionsTotal", p.nExtTotal);
+    JwKB(w, "d3d11Ext", p.hasD3D11); JwKB(w, "viewsChangeExt", p.hasViewsChange); JwKB(w, "perfCounterExt", p.hasPerfCounter);
+    JwKB(w, "refreshRateExt", p.hasRefreshRate); JwKB(w, "systemOk", p.systemOk);
+    JwKey(w, "system"); JwObj(w);
+    VR_JS(w, "name", p.systemName); JwKH(w, "vendorId", p.vendorId);
+    JwKey(w, "maxSwapchain"); JwObj(w); JwKI(w, "w", p.maxSwapW); JwKI(w, "h", p.maxSwapH); JwEnd(w);
+    JwKI(w, "maxLayers", p.maxLayers); JwKB(w, "orientationTracking", p.orientTracking); JwKB(w, "positionTracking", p.posTracking);
+    JwEnd(w);
+    JwKey(w, "views");
+    JwArr(w);
+    const int nv = p.nViews < 0 ? 0 : p.nViews > VRVIEW_N ? VRVIEW_N : p.nViews;
+    for (int i = 0; i < nv; i++) {
+        const VrViewInfo& v = p.views[i];
+        JwObj(w);
+        JwKI(w, "recW", v.recW); JwKI(w, "recH", v.recH); JwKI(w, "maxW", v.maxW); JwKI(w, "maxH", v.maxH);
+        JwKI(w, "recSamples", v.recSamples); JwKI(w, "maxSamples", v.maxSamples);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwKey(w, "d3d11Req"); JwObj(w); JwKB(w, "ok", p.reqOk); VrJsLuid(w, "luid", p.reqLuid, p.reqOk);
+    JwKH(w, "minFeatureLevel", p.reqMinFeatureLevel); JwEnd(w);
+    JwKB(w, "luidMatch", p.luidMatch);
+    JwKB(w, "faulted", p.faulted);
+    JwKI(w, "result", p.lastResult);
+    VR_JS(w, "error", p.error);
+    JwEnd(w);
+}
+static const char* VrShareFmtName(DWORD f) {
+    return f == 21 ? "A8R8G8B8" : f == 32 ? "A8B8G8R8" : f == 31 ? "A2B10G10R10" : f == 113 ? "A16B16G16R16F" : "?";
+}
+static void VrJsShare(JW* w, const VrProbeStatus& p) {
+    JwObj(w);
+    JwKB(w, "ran", p.shareRan);
+    VR_JS(w, "why", p.shareWhy);
+    JwKey(w, "formats");
+    JwArr(w);
+    for (int i = 0; i < VRSHF_N; i++) {
+        const VrShareResult& r = p.share[i];
+        char texel[32] = "";
+        const UINT nb = r.pixelBytes > 8 ? 8 : r.pixelBytes;
+        for (UINT b = 0; b < nb; b++) {
+            const size_t at = strlen(texel);
+            _snprintf_s(texel + at, sizeof(texel) - at, _TRUNCATE, "%s%02X", b ? " " : "", (unsigned)r.pixel[b]);
+        }
+        JwObj(w);
+        JwKS(w, "d3d", VrShareFmtName(r.d3dFmt));
+        JwKI(w, "d3dFmt", r.d3dFmt); JwKI(w, "dxgiFmt", r.dxgiFmt);
+        JwKH(w, "check", (DWORD)r.checkHr); JwKH(w, "create", (DWORD)r.createHr); JwKH(w, "fill", (DWORD)r.fillHr);
+        JwKH(w, "open", (DWORD)r.openHr); JwKH(w, "map", (DWORD)r.mapHr);
+        JwKS(w, "texel", texel);
+        JwKB(w, "texelOk", r.pixelOk); JwKB(w, "ran", r.ran); JwKB(w, "ok", r.ok);
+        VR_JS(w, "note", r.note);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwEnd(w);
+}
+static void VrJsProbe(JW* w, const VrProbeStatus& p, DWORD now) {
+    static const char* const kState[] = {"idle", "running", "done", "failed"};
+    JwObj(w);
+    JwKS(w, "state", p.state >= VRP_IDLE && p.state <= VRP_FAILED ? kState[p.state] : "?");
+    VR_JS(w, "why", p.why);
+    VR_JS(w, "error", p.error); // a failure outside every pass step ("" = none); pass failures are in passes[].error
+    JwKI(w, "runs", p.runs);
+    const DWORD ms = p.state == VRP_RUNNING ? now - p.startTick : (p.state == VRP_DONE || p.state == VRP_FAILED) ? p.endTick - p.startTick : 0;
+    JwKI(w, "ms", ms);
+    JwKey(w, "passes");
+    JwArr(w);
+    for (int i = 0; i < 2; i++)
+        if (p.pass[i].used) VrJsPass(w, p.pass[i], i);
+    JwEndA(w);
+    JwKey(w, "summary"); JwObj(w);
+    JwKB(w, "recOk", p.recOk); JwKI(w, "recW", p.recW); JwKI(w, "recH", p.recH);
+    JwKB(w, "maxSwapOk", p.maxSwapOk); JwKI(w, "maxSwapW", p.maxSwapW); JwKI(w, "maxSwapH", p.maxSwapH);
+    JwEnd(w);
+    JwKey(w, "d3d11"); JwObj(w);
+    JwKB(w, "ok", p.d3d11Ok); JwKH(w, "featureLevel", p.d3d11Level); VR_JS(w, "adapter", p.d3d11Adapter);
+    VrJsLuid(w, "luid", p.d3d11Luid, p.d3d11Luid.LowPart != 0 || p.d3d11Luid.HighPart != 0);
+    VR_JS(w, "why", p.d3d11Why); JwKB(w, "faulted", p.d3d11Faulted);
+    JwKey(w, "xrAdapter"); JwObj(w); JwKB(w, "differs", p.xrLuidDiffers); JwKH(w, "hr", (DWORD)p.d3d11XrHr);
+    JwKH(w, "featureLevel", p.d3d11XrLevel); VR_JS(w, "adapter", p.d3d11XrAdapter); JwEnd(w);
+    JwEnd(w);
+    JwKey(w, "share"); VrJsShare(w, p);
+    JwKey(w, "va"); JwObj(w);
+    JwKey(w, "before"); VrJsVa(w, p.vaBefore, now);
+    JwKey(w, "loaded"); VrJsVa(w, p.vaLoaded, now);
+    JwKey(w, "after"); VrJsVa(w, p.vaAfter, now);
+    JwEnd(w);
+    JwKS(w, "swapchainFormats", "listed by the headset session: section xr (formats, format)");
+    JwEnd(w);
+}
+// tick (g_vr.tick, published by gpig_vr_d3d9.cpp about once per second on the Ex device, stereo on or off)
+static void VrJsTick(JW* w, const VrTickStatus& t) {
+    static const char* const kPart[VRTK_N] = {"update", "render", "present", "proxyPresent", "texCreate", "texRelease",
+                                              "lock", "unlock"};
+    JwObj(w);
+    if (!t.windows) JwKS(w, "note", "no window published yet (the Ex device publishes one per second from its first Present)");
+    JwKB(w, "hooked", t.hooked); VR_JS(w, "why", t.why); JwKB(w, "releaseHooked", t.releaseHooked);
+    JwKI(w, "windows", t.windows); JwKF(w, "windowS", t.windowS); JwKI(w, "ticks", t.ticks);
+    JwKF(w, "tickHz", t.tickHz); JwKF(w, "tickMs", t.tickMs); JwKF(w, "otherMsPerTick", t.otherMsPerTick);
+    JwKey(w, "limiter");
+    if (t.rateOk) { JwObj(w); JwKI(w, "rate", t.rate); JwKI(w, "floor", t.rateFloor); JwKI(w, "ceiling", t.rateCeil); JwEnd(w); }
+    else JwNull(w);
+    JwKI(w, "finalReleases", t.finalReleases);
+    JwKey(w, "parts"); JwObj(w);
+    for (int i = 0; i < VRTK_N; i++) {
+        const VrTickPart& p = t.part[i];
+        JwKey(w, kPart[i]); JwObj(w);
+        JwKF(w, "callsPerSec", p.callsPerSec); JwKF(w, "msPerSec", p.msPerSec); JwKF(w, "msPerCall", p.msPerCall);
+        JwKF(w, "callsPerTick", p.callsPerTick); JwKF(w, "msPerTick", p.msPerTick);
+        JwEnd(w);
+    }
+    JwEnd(w);
+    JwEnd(w);
+}
+// xr (g_vr.xr, the headset session: gpig_vr_xr.cpp)
+static void VrJsXr(JW* w, const VrXrStatus& x, DWORD now) {
+    static const char* const kPhase[] = {"off", "bringup", "session", "teardown", "failed"};
+    static const char* const kState[] = {"none", "idle", "ready", "synchronized", "visible", "focused", "stopping",
+                                         "loss_pending", "exiting"};
+    JwObj(w);
+    JwKS(w, "phase", x.phase >= VRXP_OFF && x.phase <= VRXP_FAILED ? kPhase[x.phase] : "?");
+    JwKS(w, "xrState", x.xrState >= 0 && x.xrState <= 8 ? kState[x.xrState] : "?");
+    JwKB(w, "running", x.running); JwKB(w, "readyHeld", x.readyHeld); JwKB(w, "exitRequested", x.exitRequested);
+    JwKB(w, "lost", x.lost); JwKB(w, "faulted", x.faulted);
+    VR_JS(w, "stage", x.stage); VR_JS(w, "why", x.why);
+    JwKI(w, "attempts", x.attempts);
+    JwKI(w, "msSinceStart", x.startTick ? (long long)(DWORD)(now - x.startTick) : -1);
+    JwKI(w, "msSinceHandover", x.handoverTick ? (long long)(DWORD)(now - x.handoverTick) : -1);
+    JwKS(w, "sel", VrRuntimeSelName((UINT)x.sel)); VR_JS(w, "selWhy", x.selWhy);
+    VR_JS(w, "manifest", x.manifest); VR_JS(w, "library", x.library); VR_JS(w, "runtimeName", x.runtimeName);
+    VrJsVer(w, "runtimeVersion", x.runtimeVersion); VrJsVer(w, "apiVersion", x.apiVersion);
+    JwKB(w, "extViewsChange", x.extViewsChange); JwKB(w, "extPerfCounter", x.extPerfCounter);
+    VR_JS(w, "systemName", x.systemName);
+    JwKI(w, "maxSwapW", x.maxSwapW); JwKI(w, "maxSwapH", x.maxSwapH); JwKI(w, "maxLayers", x.maxLayers);
+    JwKB(w, "posTracking", x.posTracking); JwKB(w, "hmdWait", x.hmdWait); JwKI(w, "hmdTries", x.hmdTries);
+    JwKB(w, "sizeKnown", x.sizeKnown); JwKI(w, "recW", x.recW); JwKI(w, "recH", x.recH); JwKI(w, "maxW", x.maxW);
+    JwKI(w, "maxH", x.maxH); JwKI(w, "viewSerial", x.viewSerial);
+    VrJsLuid(w, "luid", x.luid, x.luid.LowPart != 0 || x.luid.HighPart != 0);
+    JwKI(w, "d3d11Level", x.d3d11Level); JwKI(w, "minLevel", x.minLevel); VR_JS(w, "d3d11Adapter", x.d3d11Adapter);
+    JwKey(w, "formats"); JwArr(w);
+    for (int i = 0; i < x.nFormats && i < VRXF_N; i++) JwInt(w, x.formats[i]);
+    JwEndA(w);
+    JwKI(w, "format", x.format); JwKB(w, "srgb", x.srgb); JwKI(w, "blendMode", x.blendMode);
+    JwKS(w, "layout", x.layout == VRXL_SPLIT ? "split" : "single");
+    JwKI(w, "swapW", x.swapW); JwKI(w, "swapH", x.swapH); JwKI(w, "swapImages", x.swapImages); JwKI(w, "swapCreates", x.swapCreates);
+    // the app space (LOCAL / STAGE) and the level check of LOCAL against STAGE
+    JwKS(w, "space", x.space == VRXS_STAGE ? "stage" : "local"); VR_JS(w, "spaceWhy", x.spaceWhy);
+    JwKB(w, "spaceProblem", x.spaceProblem); JwKB(w, "stageListed", x.stageListed); JwKB(w, "stageOk", x.stageOk);
+    JwKF(w, "localTiltDeg", x.localTiltDeg); JwKI(w, "levelChecks", x.levelChecks); JwKI(w, "spaceSwitches", x.spaceSwitches);
+    JwKI(w, "spaceSerial", x.spaceSerial); JwKI(w, "spaceChangeTime", x.spaceChangeTime);
+    JwKey(w, "frames"); JwObj(w);
+    JwKI(w, "waits", x.waits); JwKI(w, "begins", x.begins); JwKI(w, "discarded", x.discarded); JwKI(w, "ends", x.ends);
+    JwKI(w, "layersNew", x.layersNew); JwKI(w, "layersHeld", x.layersHeld); JwKI(w, "layersNone", x.layersNone);
+    JwKI(w, "copyFails", x.copyFails); JwKI(w, "openFails", x.openFails); JwKI(w, "imageTimeouts", x.imageTimeouts);
+    JwKI(w, "frameErrors", x.frameErrors); JwKI(w, "eventsLost", x.eventsLost);
+    JwEnd(w);
+    JwKF(w, "hmdHz", x.hmdHz); JwKF(w, "waitMs", x.waitMs); JwKF(w, "copyFenceMs", x.copyFenceMs); JwKF(w, "submitMs", x.submitMs);
+    JwKF(w, "predictMs", x.predictMs); JwKI(w, "lastDisplayTime", x.lastDisplayTime);
+    JwEnd(w);
+}
+// mode (g_vr.mode, the VR mode controller: gpig_vr_core.cpp)
+static void VrJsModeSt(JW* w, const VrModeStatus& m, DWORD now) {
+    JwObj(w);
+    JwKS(w, "state", VrModeStateName(m.state)); VR_JS(w, "why", m.why);
+    JwKI(w, "msInState", m.stateTick ? (long long)(DWORD)(now - m.stateTick) : -1);
+    JwKI(w, "enters", m.enters); JwKI(w, "exits", m.exits); JwKI(w, "fails", m.fails); JwKI(w, "retries", m.retries);
+    JwKB(w, "lockedByVr", m.lockedByVr); JwKI(w, "targetW", m.targetW); JwKI(w, "targetH", m.targetH);
+    JwKI(w, "viewSerial", m.viewSerial);
+    JwKey(w, "rateTarget"); JwObj(w); // [0x90C290]
+    JwKB(w, "set", m.rateSet); JwKI(w, "saved", m.rateSaved); JwKI(w, "ours", m.rateOurs);
+    JwKB(w, "restorePending", m.rateRestorePending);
+    JwEnd(w);
+    JwKB(w, "autoDone", m.autoDone); VR_JS(w, "autoWhy", m.autoWhy);
+    JwEnd(w);
+}
+// loop (g_vr.loop, the VR limiter F1: gpig_vr_loop.cpp)
+static void VrJsLoop(JW* w, const VrLoopStatus& l) {
+    JwObj(w);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", l.gateDone); JwKB(w, "ok", l.gate.ok); VR_JS(w, "why", l.gate.why);
+    JwEnd(w);
+    JwKB(w, "armed", l.armed);
+    JwKI(w, "vrFrames", l.vrFrames); JwKI(w, "stockFrames", l.stockFrames);
+    JwKI(w, "rate", l.rate); JwKF(w, "hmdHz", l.hmdHz); JwKF(w, "deltaMinMs", l.deltaMinMs); JwKF(w, "deltaMaxMs", l.deltaMaxMs);
+    JwKI(w, "halfRate", l.halfRate); JwKI(w, "rateClamped", l.rateClamped);
+    JwKey(w, "msPerFrame"); JwObj(w);
+    JwKF(w, "wait", l.waitMs); JwKF(w, "update", l.updateMs); JwKF(w, "present", l.presentMs); JwKF(w, "render", l.renderMs);
+    JwKF(w, "eyeWait", l.eyeWaitMs); JwKF(w, "submit", l.submitMs); JwKF(w, "frame", l.frameMs);
+    JwEnd(w);
+    JwKI(w, "eyeTimeouts", l.eyeTimeouts); JwKI(w, "eyesMissing", l.eyesMissing); JwKI(w, "mirrorBusy", l.mirrorBusy);
+    JwKI(w, "focusSwallowed", l.focusSwallowed);
+    JwKB(w, "faulted", l.faulted); VR_JS(w, "faultWhere", l.faultWhere);
+    JwEnd(w);
+}
+// views (g_vr.view, the head pose H1 and the headset projections: gpig_vr_render.cpp)
+static void VrJsViews(JW* w, const VrViewStatus& v) {
+    JwObj(w);
+    JwKB(w, "active", v.active);
+    JwKI(w, "latches", v.latches); JwKI(w, "latchFails", v.latchFails); JwKI(w, "poseWrites", v.poseWrites);
+    JwKI(w, "poseChanged", v.poseChanged);
+    JwKV3(w, "rawP", v.rawP);
+    JwKey(w, "rawQ"); JwArr(w); for (int i = 0; i < 4; i++) JwF(w, v.rawQ[i]); JwEndA(w);
+    JwKV3(w, "headPos", v.headPos); JwKV3(w, "headFwd", v.headFwd);
+    JwKF(w, "boomYawDeg", v.boomYawDeg); JwKF(w, "worldScale", v.worldScale); JwKF(w, "ipdMm", v.ipdMm); JwKF(w, "sep", v.sep);
+    static const char* const kEye[2] = {"left", "right"};
+    JwKey(w, "fovDeg"); JwObj(w);
+    for (int e = 0; e < 2; e++) {
+        JwKey(w, kEye[e]); JwObj(w);
+        JwKF(w, "l", v.fovDeg[e][0]); JwKF(w, "r", v.fovDeg[e][1]); JwKF(w, "u", v.fovDeg[e][2]); JwKF(w, "d", v.fovDeg[e][3]);
+        JwEnd(w);
+    }
+    JwEnd(w);
+    JwKF(w, "cantDeg", v.cantDeg);
+    JwKI(w, "recentres", v.recentres); JwKB(w, "recentrePending", v.recentrePending); JwKF(w, "yaw0Deg", v.yaw0Deg);
+    JwKV3(w, "p0", v.p0);
+    JwKS(w, "boomSource", v.boomMooch ? "mooch" : v.boomFpKind != VRFV_NONE ? "fp" : "game");
+    JwKS(w, "fpKind", VrFpViewKindName(v.boomFpKind));
+    JwEnd(w);
+}
+// fp (g_vr.fp, first-person Darwin: gpig_vr_fp.cpp); angles in degrees, lengths in world units
+static void VrJsFp(JW* w, const VrFpStatus& f) {
+    JwObj(w);
+    JwKS(w, "state", VrFpStateName(f.state)); VR_JS(w, "why", f.why);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", f.gateDone); JwKB(w, "ok", f.gateOk); VR_JS(w, "why", f.gateWhy); JwKI(w, "sigs", f.sigs);
+    JwKey(w, "stop"); JwObj(w);
+    JwKB(w, "ok", f.stopGateOk); VR_JS(w, "why", f.stopGateWhy); JwKI(w, "sigs", f.stopSigs);
+    JwEnd(w);
+    JwEnd(w);
+    JwKey(w, "owner"); JwObj(w);
+    JwKH(w, "darwin", f.darwin); JwKH(w, "h", f.h); JwKH(w, "camModeId", f.camModeId); JwKH(w, "ctlModeId", f.ctlModeId);
+    JwKey(w, "fns"); JwArr(w);
+    for (int k = 0; k < VRFN_COUNT; k++) {
+        JwObj(w);
+        JwKS(w, "name", VrFpFnName(k)); JwKH(w, "fn", f.fn[k]); JwKH(w, "mode", f.fnMode[k]);
+        JwKB(w, "active", ((f.activeMask >> k) & 1u) != 0);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwEnd(w);
+    JwKey(w, "stance"); JwObj(w);
+    JwKB(w, "ok", f.stanceOk); VR_JS(w, "why", f.stanceWhy);
+    JwKS(w, "want", f.wantFours ? "fours" : "upright"); JwKS(w, "method", VrFpMethodName(f.method));
+    JwKS(w, "foursMode", VrFpFoursModeName(f.foursMode));
+    JwKH(w, "moveMode", f.moveModeId); JwKH(w, "dashMode", f.dashModeId);
+    JwKB(w, "blocked", f.blocked); JwKB(w, "boost", f.boost); JwKB(w, "postBoost", f.postBoost);
+    JwKF(w, "stick", f.stick); JwKF(w, "throttle", f.throttle); JwKF(w, "timer", f.timer);
+    JwKI(w, "timerClamps", f.timerClamps); JwKI(w, "standUps", f.standUps); JwKI(w, "standRefused", f.standRefused);
+    JwKI(w, "foursWrites", f.foursWrites); JwKI(w, "sprintHolds", f.sprintHolds); JwKI(w, "presses", f.presses);
+    JwKI(w, "postBoosts", f.postBoosts); JwKI(w, "tunableWrites", f.tunableWrites); JwKB(w, "tunablesHeld", f.tunablesHeld);
+    JwKS(w, "stayStopped", VrFpStayStoppedName(f.stayStopped)); JwKB(w, "stopHeld", f.stopHeld);
+    VR_JS(w, "stopWhy", f.stopWhy); JwKI(w, "stopHolds", f.stopHolds); JwKI(w, "stopClears", f.stopClears);
+    JwKI(w, "stopRestores", f.stopRestores); JwKI(w, "stillHolds", f.stillHolds); JwKI(w, "boostClears", f.boostClears);
+    JwEnd(w);
+    JwKey(w, "eye"); JwObj(w);
+    JwKS(w, "source", VrFpEyeSourceName(f.eyeSource)); JwKB(w, "low", f.eyeLow);
+    JwKF(w, "targetHeight", f.targetH); JwKF(w, "targetForward", f.targetF);
+    JwKF(w, "height", f.height); JwKF(w, "forward", f.forward); JwKF(w, "rootY", f.rootY); JwKF(w, "filteredY", f.filtY);
+    JwKV3(w, "anchor", f.anchor); JwKI(w, "anchorJumps", f.anchorJumps); JwKV3(w, "eye", f.eye);
+    JwKS(w, "viewKind", VrFpViewKindName(f.viewKind)); JwKI(w, "views", f.views);
+    JwKB(w, "castsOk", f.castsOk); VR_JS(w, "castWhy", f.castWhy); JwKI(w, "castRuns", f.castRuns);
+    JwKey(w, "castHits"); JwArr(w); for (int i = 0; i < 3; i++) JwU(w, f.castHits[i]); JwEndA(w);
+    JwKI(w, "castFaults", f.castFaults);
+    JwKV3(w, "free", f.free);
+    JwEnd(w);
+    JwKey(w, "yaw"); JwObj(w);
+    JwKB(w, "headOk", f.headOk); JwKF(w, "B", f.bodyYawDeg); JwKF(w, "headYaw", f.headYawDeg);
+    JwKF(w, "headPitch", f.headPitchDeg); JwKS(w, "moveDir", VrFpMoveDirName(f.moveDir));
+    JwKI(w, "adopts", f.adopts); JwKI(w, "mouseTicks", f.mouseTicks);
+    JwEnd(w);
+    JwKey(w, "rig"); JwObj(w);
+    JwKI(w, "writes", f.rigWrites); JwKI(w, "highlightSkips", f.highlightSkips); JwKB(w, "shrinkOn", f.shrinkOn);
+    JwKF(w, "m", f.shrinkM); VR_JS(w, "shrinkWhy", f.shrinkWhy);
+    JwEnd(w);
+    JwKey(w, "hide"); JwObj(w);
+    JwKS(w, "mode", VrFpHideName(f.hide)); JwKI(w, "n", f.hideN); JwKB(w, "darwin", f.hideDarwin);
+    JwKI(w, "gadgets", f.hideGadgets); JwKB(w, "mooch", f.hideMooch);
+    JwKey(w, "vtables"); JwArr(w); for (UINT i = 0; i < f.hideVtN && i < 8; i++) JwHex(w, f.hideVt[i]); JwEndA(w);
+    JwKB(w, "darwinCond", f.hideCond);
+    JwKey(w, "items"); JwArr(w);
+    for (UINT i = 0; i < f.hideItemN && i < 8; i++) {
+        JwObj(w); JwKH(w, "item", f.hideItem[i]); JwKH(w, "joint", f.hideJoint[i]); JwEnd(w);
+    }
+    JwEndA(w);
+    JwKI(w, "passes", f.hideApplied); JwKI(w, "changedOnRestore", f.hideChanged);
+    JwEnd(w);
+    JwKey(w, "blink"); JwObj(w);
+    JwKB(w, "on", f.blinkOn); JwKI(w, "count", f.blinks); VR_JS(w, "lastWhy", f.blinkWhy);
+    JwEnd(w);
+    JwKB(w, "faulted", f.faulted); VR_JS(w, "faultWhere", f.faultWhere); JwKI(w, "faults", f.faults);
+    JwEnd(w);
+}
+// body (g_vr.body, Darwin's visible body: gpig_vr_body.cpp)
+static void VrJsBody(JW* w, const VrBodyStatus& b) {
+    static const char* const kSite[VRPS_FOREIGN + 1] = {"stock", "ours", "foreign"};
+    static const char* const kPart[VRBP_N] = {"mask", "edit", "shadow", "flat"};
+    static const char* const kSiteId[VRBSITE_N] = {"O1", "SH", "W2"};
+    static const char* const kJoint[6] = {"joint7C", "joint09", "joint2F", "joint7B", "joint2E", "joint2A"};
+    JwObj(w);
+    JwKS(w, "state", VrBodyStateName(b.state)); VR_JS(w, "why", b.why);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", b.gateDone); JwKB(w, "ok", b.gateOk); VR_JS(w, "why", b.gateWhy); JwKI(w, "sigs", b.sigs);
+    JwEnd(w);
+    JwKey(w, "parts"); JwObj(w);
+    for (int p = 0; p < VRBP_N; p++) {
+        JwKey(w, kPart[p]); JwObj(w); JwKB(w, "ok", b.part[p].ok); VR_JS(w, "why", b.part[p].why); JwEnd(w);
+    }
+    JwEnd(w);
+    JwKey(w, "sites"); JwObj(w);
+    for (int k = 0; k < VRBSITE_N; k++) JwKS(w, kSiteId[k], b.site[k] <= VRPS_FOREIGN ? kSite[b.site[k]] : "?");
+    JwEnd(w);
+    JwKS(w, "mode", VrBodyModeName(b.mode)); JwKS(w, "wanted", VrBodyModeName(b.wanted));
+    JwKS(w, "shadow", VrBodyShadowName(b.shadow)); JwKS(w, "darwinEntry", VrBodyEntryName(b.entry));
+    JwKH(w, "darwin", b.darwin); JwKH(w, "renderer", b.renderer); JwKH(w, "instance", b.instance); JwKH(w, "geo", b.geo);
+    JwKey(w, "model"); JwObj(w);
+    JwKB(w, "ok", b.modelOk); VR_JS(w, "why", b.modelWhy);
+    JwKey(w, "segHash"); JwArr(w); for (int k = 0; k < 6; k++) JwHex(w, b.segHash[k]); JwEndA(w);
+    JwKH(w, "head", b.subHead); JwKI(w, "neck", b.neck); JwKB(w, "headOk", b.headOk);
+    JwKH(w, "armR", b.subArmR); JwKH(w, "armL", b.subArmL); JwKB(w, "skinDraw", b.skinDraw);
+    JwEnd(w);
+    JwKey(w, "bones"); JwObj(w);
+    JwKI(w, "count", b.bones); JwKB(w, "ok", b.modelOk);
+    for (int j = 0; j < 6; j++) JwKI(w, kJoint[j], b.jointBone[j] == 0xFF ? -1 : (long long)b.jointBone[j]);
+    JwEnd(w);
+    JwKH(w, "passEnable", b.passEnable); JwKI(w, "buildPass", b.buildPass); JwKH(w, "cpuSegs", b.cpuSegs);
+    JwKey(w, "mask"); JwObj(w);
+    JwKH(w, "bits", b.maskBits); JwKI(w, "passes", b.maskPasses); JwKI(w, "wipes", b.maskWipes);
+    JwKI(w, "fallbacks", b.maskFallbacks); JwKI(w, "skips", b.maskSkips);
+    JwEnd(w);
+    JwKey(w, "edits"); JwObj(w);
+    JwKey(w, "set"); JwArr(w); JwHex(w, b.editSet[0]); JwHex(w, b.editSet[1]); JwEndA(w);
+    JwKI(w, "writes", b.editWrites); JwKI(w, "restores", b.editRestores); JwKI(w, "o1Wraps", b.o1Wraps);
+    JwKI(w, "changedOnRestore", b.changedOnRestore); JwKI(w, "skips", b.editSkips); VR_JS(w, "skipWhy", b.editSkipWhy);
+    JwKI(w, "backstops", b.backstopRestores);
+    JwEnd(w);
+    JwKey(w, "shadowWrap"); JwObj(w);
+    JwKB(w, "want", b.shadowWant); JwKI(w, "passes", b.shadowPasses); JwKI(w, "masked", b.shadowMasked);
+    JwKI(w, "gadgets", b.shadowGadgets); JwKI(w, "wipes", b.shadowWipes);
+    JwEnd(w);
+    JwKI(w, "gadgetsShown", b.gadgetsShown);
+    JwKey(w, "eye"); JwObj(w); JwKF(w, "forward", b.eyeForward); JwKB(w, "fours", b.fours); JwEnd(w);
+    JwKey(w, "flat"); JwObj(w);
+    JwKB(w, "on", b.flatOn); JwKI(w, "maskWrites", b.flatMaskWrites); JwKI(w, "editWrites", b.flatEditWrites);
+    VR_JS(w, "why", b.flatWhy);
+    JwEnd(w);
+    JwKey(w, "debug"); JwObj(w);
+    JwKH(w, "mask", b.dbgMask); JwKI(w, "bone", b.dbgBone == 0xFF ? -1 : (long long)b.dbgBone);
+    JwEnd(w);
+    JwKB(w, "faulted", b.faulted); VR_JS(w, "faultWhere", b.faultWhere); JwKI(w, "faults", b.faults);
+    JwEnd(w);
+}
+// mooch (g_vr.mooch, the Mooch steering: gpig_vr_mooch.cpp); angles in degrees, climb positive
+static void VrJsMooch(JW* w, const VrMoochStatus& m) {
+    JwObj(w);
+    JwKS(w, "state", VrMoochStateName(m.state)); VR_JS(w, "why", m.why);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", m.gateDone); JwKB(w, "ok", m.gateOk); VR_JS(w, "why", m.gateWhy); JwKI(w, "sigs", m.sigs);
+    JwEnd(w);
+    JwKS(w, "steer", VrMoochSteerName(m.steer)); JwKS(w, "view", VrMoochViewName(m.view));
+    JwKS(w, "shape", VrMoochShapeName(m.shape)); JwKS(w, "chaseYaw", VrMoochChaseYawName(m.chaseYaw));
+    JwKB(w, "isMooch", m.isMooch); JwKH(w, "flyModeId", m.flyModeId); JwKH(w, "camModeId", m.camModeId);
+    JwKI(w, "scheme", m.scheme);
+    JwKB(w, "engaged", m.engaged); JwKB(w, "headOk", m.headOk);
+    JwKF(w, "headYawDeg", m.headYawDeg); JwKF(w, "headPitchDeg", m.headPitchDeg); JwKF(w, "yawWeight", m.yawWeight);
+    JwKF(w, "bodyYawDeg", m.bodyYawDeg); JwKF(w, "psiDeg", m.psiDeg); JwKF(w, "psiCDeg", m.psiCDeg);
+    JwKF(w, "phiDeg", m.phiDeg); JwKF(w, "pb", m.pbDeg); JwKF(w, "lastAddedDeg", m.lastAddedDeg);
+    JwKey(w, "task"); JwObj(w);
+    JwKH(w, "ptr", m.task); JwKB(w, "vtOk", m.taskVtOk);
+    JwKF(w, "hdgTgtDeg", m.taskHdgTgtDeg); JwKF(w, "hdgDeg", m.taskHdgDeg); JwKF(w, "pitchTgtDeg", m.taskPitchTgtDeg);
+    JwKF(w, "pitchDeg", m.taskPitchDeg); JwKF(w, "speedTgt", m.taskSpeedTgt);
+    JwEnd(w);
+    JwKey(w, "rig"); JwObj(w);
+    JwKB(w, "ok", m.rigOk); JwKF(w, "yawDeg", m.rigYawDeg); JwKF(w, "pitchDeg", m.rigPitchDeg);
+    JwKF(w, "latchYawDeg", m.rigLatchYawDeg); JwKF(w, "turn91C", m.rigTurn91C); JwKF(w, "rate920", m.rigRate920);
+    JwKey(w, "limDeg"); JwArr(w); JwF(w, m.rigLimDeg[0]); JwF(w, m.rigLimDeg[1]); JwEndA(w);
+    JwEnd(w);
+    JwKey(w, "cursor"); JwObj(w);
+    JwKB(w, "ok", m.cursorOk); JwKI(w, "pinned", m.cursorPinned);
+    JwKey(w, "raw"); JwArr(w); JwF(w, m.cursorRaw[0]); JwF(w, m.cursorRaw[1]); JwEndA(w);
+    JwKey(w, "atLaunch"); JwArr(w); JwF(w, m.cursorAtLaunch[0]); JwF(w, m.cursorAtLaunch[1]); JwEndA(w);
+    JwEnd(w);
+    JwKey(w, "mouse"); JwObj(w);
+    JwKI(w, "dx", m.mouseDx); JwKI(w, "dy", m.mouseDy); JwKI(w, "ticks", m.mouseTicks);
+    JwEnd(w);
+    JwKey(w, "chase"); JwObj(w);
+    JwKF(w, "D", m.chaseD); JwKF(w, "raiseDeg", m.chaseRaiseDeg); JwKF(w, "parallaxMaxDeg", m.chaseParallaxMaxDeg);
+    JwKF(w, "parallaxDeg", m.chaseParallaxDeg); JwKF(w, "leanRefY", m.chaseLeanRefY);
+    JwKV3(w, "lean", m.chaseLean); JwKV3(w, "eye", m.chaseEye); JwKF(w, "depressionDeg", m.depressionDeg);
+    JwEnd(w);
+    JwKey(w, "release"); JwObj(w);
+    JwKB(w, "pending", m.relPending); JwKI(w, "ms", m.relMs);
+    JwKey(w, "xd"); JwArr(w); JwU(w, m.relXd[0]); JwU(w, m.relXd[1]); JwEndA(w);
+    JwKI(w, "stablePresents", m.relStable);
+    JwKey(w, "centred"); JwArr(w); JwInt(w, m.relCentred[0]); JwInt(w, m.relCentred[1]); JwEndA(w);
+    JwEnd(w);
+    JwKey(w, "counts"); JwObj(w);
+    JwKI(w, "flights", m.flights); JwKI(w, "activeTicks", m.activeTicks); JwKI(w, "writes", m.writes);
+    JwKI(w, "taskSkips", m.taskSkips); JwKI(w, "turnClamped", m.turnClamped); JwKI(w, "headLost", m.headLost);
+    JwKI(w, "releases", m.releases); JwKI(w, "waits", m.waits);
+    JwEnd(w);
+    JwKB(w, "faulted", m.faulted); VR_JS(w, "faultWhere", m.faultWhere);
+    JwEnd(w);
+}
+static int H_VrStatus(GPRpcCall* c) {
+    const char* sec = PStr(c, "section", 16);
+    if (c->err) return 0;
+    // the section list: names are compared, never an index; the refusal text is built from the list
+    static const char* const kSec[] = {"all", "config", "d3d9", "size", "va", "probe", "stereo", "tick", "xr", "mode", "loop",
+                                       "views", "mooch", "fp", "body"};
+    const int nSec = (int)(sizeof(kSec) / sizeof(kSec[0]));
+    const char* want = sec ? sec : "all";
+    bool known = false;
+    for (int i = 0; i < nSec; i++) if (!strcmp(want, kSec[i])) known = true;
+    if (!known) {
+        char list[200] = "one of";
+        for (int i = 0; i < nSec; i++) {
+            strncat_s(list, sizeof(list), i ? ", " : " ", _TRUNCATE);
+            strncat_s(list, sizeof(list), kSec[i], _TRUNCATE);
+        }
+        return BadParam(c, "section", list), 0;
+    }
+    const bool all = !strcmp(want, "all");
+#define VR_SEC(name) (all || !strcmp(want, (name)))
+    static GPVrState s; // the pipe thread is its only user (RT_PIPE)
+    VrSnapshot(&s);
+    const DWORD now = GetTickCount();
+    JW* w = &c->res;
+    JwObj(w);
+    JwKB(w, "enabled", s.cfg.enabled != 0);
+    if (VR_SEC("config")) { JwKey(w, "config"); VrJsConfig(w, s.cfg); }
+    if (VR_SEC("d3d9")) { JwKey(w, "gates"); VrJsGates(w, s); JwKey(w, "d3d9"); VrJsD3d9(w, s.d3d); }
+    if (VR_SEC("size")) { JwKey(w, "size"); VrJsSize(w, s.size, now); }
+    if (VR_SEC("va")) { JwKey(w, "va"); VrJsVaRing(w, s.va, now); }
+    if (VR_SEC("probe")) { JwKey(w, "probe"); VrJsProbe(w, s.probe, now); }
+    if (VR_SEC("stereo")) { JwKey(w, "stereo"); VrJsStereo(w, s); }
+    if (VR_SEC("tick")) { JwKey(w, "tick"); VrJsTick(w, s.tick); }
+    if (VR_SEC("xr")) { JwKey(w, "xr"); VrJsXr(w, s.xr, now); }
+    if (VR_SEC("mode")) { JwKey(w, "mode"); VrJsModeSt(w, s.mode, now); }
+    if (VR_SEC("loop")) { JwKey(w, "loop"); VrJsLoop(w, s.loop); }
+    if (VR_SEC("views")) { JwKey(w, "views"); VrJsViews(w, s.view); }
+    if (VR_SEC("mooch")) { JwKey(w, "mooch"); VrJsMooch(w, s.mooch); }
+    if (VR_SEC("fp")) { JwKey(w, "fp"); VrJsFp(w, s.fp); }
+    if (VR_SEC("body")) { JwKey(w, "body"); VrJsBody(w, s.body); }
+#undef VR_SEC
+    JwEnd(w);
+    return 0;
+}
+#undef VR_JS
 
 static void LockJson(JW* w, const GPLock* lk) {
     JwKH(w, "t", lk->t);
@@ -4483,6 +5377,220 @@ static int H_Noclip(GPRpcCall* c) {
     return Queued(c, true, false);
 }
 
+// Drive RDV (gpig_rdv.cpp GPRdvRequest): the Player tab's Drive RDV / Leave RDV button with its gates. The tick attaches or
+// leaves (the drive of this feature or the game's own RDV) and verifies over the next ticks (outcome "started"; the result
+// lines are action events). dry_run = gates + status + what a leave acts on.
+static int H_RdvDrive(GPRpcCall* c) {
+    int want = 0;
+    bool keep = false;
+    if (PHas(c, "on")) { bool on = false; if (!PBool(c, "on", false, &on)) return 0; want = on ? 1 : 2; }
+    if (!PBool(c, "keep_on_death", false, &keep)) return 0;
+    const bool dry = DryRun(c);
+    if (!dry) InterlockedExchange(&g_rpcEnqueueId, (LONG)c->serial);
+    const char* why = GPRdvRequest(want, keep, dry);
+    InterlockedExchange(&g_rpcEnqueueId, 0);
+    const char* st = "";
+    const char* msg = "";
+    GPRdvStatus(&st, &msg);
+    const char* rdv = GPRdvLeaveTarget();
+    if (why) { CallError(c, E_REFUSED, "%s", why); JW* d = DataBegin(c); JwKS(d, "state", st); JwKS(d, "status", msg); JwKS(d, "rdv", rdv); DataEnd(c); return 0; }
+    if (dry) { JW* w = &c->res; JwObj(w); JwKB(w, "dryRun", true); JwKB(w, "wouldQueue", true); JwKS(w, "state", st); JwKS(w, "status", msg); JwKS(w, "rdv", rdv); JwEnd(w); return 0; }
+    return Queued(c, true, false);
+}
+
+// Missiles on foot (gpig_missile.cpp): the assistant holds the missile key. on:true = held (painting starts or continues in
+// the next ticks), on:false = released (the next tick fires at the locks; released = there is a hold to release). A
+// hold ends without firing 5 s after the last on:true, with the kill switch or the Player tab's Cancel. The lock / fire
+// lines follow as action events. Answered at once with the state; dry_run = the gate verdict.
+// The missile sound graft (gpig_sndgraft.cpp): state, the speech node and headers, the source of the samples.
+static void SoundGraftJson(JW* w) {
+    GPSndGraftView g;
+    GPSndGraftGet(&g);
+    JwObj(w);
+    JwKS(w, "state", g.state);
+    JwKB(w, "installed", g.installed);
+    JwKB(w, "want", g.want);
+    JwKB(w, "sigsOk", g.sigsOk);
+    JwKH(w, "node", g.node);
+    JwKH(w, "curHdr", g.curHdr);
+    JwKH(w, "origHdr", g.origHdr);
+    JwKH(w, "newHdr", g.newHdr);
+    JwKH(w, "origSize", g.origSize);
+    JwKH(w, "newSize", g.newSize);
+    JwKI(w, "rows", g.rows);
+    JwKI(w, "builds", g.builds);
+    JwKS(w, "srcState", g.srcState);
+    char src[48] = "";
+    if (g.srcBank) _snprintf_s(src, sizeof(src), _TRUNCATE, "File_COM 0x%08X", g.srcBank);
+    JwKS(w, "src", src);
+    JwKI(w, "sfx", g.sfx);
+    JwKI(w, "elements", g.elements);
+    JwKI(w, "waves", g.waves);
+    JwKH(w, "bytes", g.bytes);
+    JwKH(w, "buf", g.buf);
+    JwKH(w, "bufBytes", g.bufBytes);
+    JwKS(w, "why", g.why);
+    JwEnd(w);
+}
+// sound.banks: the audio bank manager's list in lookup order (the engine plays an sfx from the first node in state 4 whose
+// header holds it), plus the graft. Reads only.
+static int H_SoundBanks(GPRpcCall* c) {
+    GPSndBankRow rows[32];
+    DWORD bm = 0;
+    int enabled = 0, active = 0;
+    const int n = GPSndBanks(rows, 32, &bm, &enabled, &active);
+    JW* w = &c->res;
+    JwObj(w);
+    JwKB(w, "readable", n >= 0);
+    JwKH(w, "bm", bm);
+    JwKI(w, "enabled", enabled);
+    JwKI(w, "active", active);
+    JwKey(w, "nodes"); JwArr(w);
+    for (int i = 0; i < n && i < 32; i++) {
+        const GPSndBankRow& r = rows[i];
+        JwObj(w);
+        JwKI(w, "order", i);
+        JwKH(w, "node", r.node);
+        JwKH(w, "bank", r.bank);
+        JwKH(w, "slot", r.slot);
+        JwKI(w, "state", (long long)r.state);
+        JwKH(w, "base", r.base);
+        JwKH(w, "header", r.hdr);
+        JwKH(w, "headerSize", r.hdrSize);
+        JwKH(w, "dataSize", r.dataSize);
+        JwKI(w, "sfx", r.sfx);
+        JwKI(w, "voices", r.voices);
+        JwKF(w, "gain", r.gain);
+        JwKB(w, "graft", r.graft);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwKey(w, "graft"); SoundGraftJson(w);
+    JwEnd(w);
+    return 0;
+}
+static void MissileStateJson(JW* w, const GPMissileView& v) {
+    JwKS(w, "state", v.state);
+    JwKI(w, "locks", v.locks);
+    JwKI(w, "maxLocks", v.maxLocks);
+    JwKI(w, "ammo", v.ammo);
+    JwKB(w, "mcpHold", v.mcpHold);
+    JwKS(w, "why", v.why);
+    JwKS(w, "status", v.last);
+}
+static int H_MissilesHold(GPRpcCall* c) {
+    bool on = false;
+    if (!PBool(c, "on", false, &on)) return 0;
+    if (!PHas(c, "on")) return BadParam(c, "on", "boolean"), 0;
+    const bool dry = DryRun(c);
+    bool holding = false;
+    const char* why = GPMissileHold(on, dry, &holding);
+    GPMissileView v;
+    GPMissileGetView(&v);
+    if (why) { CallError(c, E_REFUSED, "%s", why); JW* d = DataBegin(c); MissileStateJson(d, v); DataEnd(c); return 0; }
+    JW* w = &c->res;
+    JwObj(w);
+    const bool painting = strcmp(v.state, "painting") == 0;
+    if (dry) {
+        JwKB(w, "dryRun", true);
+        if (on) JwKB(w, "wouldHold", true);
+        else JwKB(w, "wouldRelease", holding);
+    } else {
+        JwKS(w, "outcome", "done");
+        if (!on) JwKB(w, "released", holding);
+        char t[200];
+        if (on) _snprintf_s(t, sizeof(t), _TRUNCATE, "missile key held: the next game ticks lock on along the aim (call again within 5 s to "
+                                                     "keep holding; without a call the locks drop and nothing fires)");
+        else if (!holding) _snprintf_s(t, sizeof(t), _TRUNCATE, "no assistant hold to release: nothing fires");
+        else if (painting && v.locks > 0)
+            _snprintf_s(t, sizeof(t), _TRUNCATE, "missile key released: the next game tick fires %d missile%s at the locks (watch the action events)",
+                        v.locks, v.locks == 1 ? "" : "s");
+        else if (painting) _snprintf_s(t, sizeof(t), _TRUNCATE, "missile key released without a lock: nothing fires");
+        else _snprintf_s(t, sizeof(t), _TRUNCATE, "missile key released (state %s): no new volley", v.state);
+        JwKS(w, "text", t);
+    }
+    MissileStateJson(w, v);
+    JwEnd(w);
+    return 0;
+}
+static int H_MissilesState(GPRpcCall* c) {
+    GPMissileView v;
+    GPMissileGetView(&v);
+    JW* w = &c->res;
+    JwObj(w);
+    JwKB(w, "available", v.sigsOk);
+    MissileStateJson(w, v);
+    JwKS(w, "key", v.keyName);
+    JwKB(w, "lockAny", v.lockAny);
+    JwKI(w, "ammoMax", v.ammoMax);
+    JwKey(w, "lockList"); JwArr(w);
+    for (int i = 0; i < v.locks && i < 8; i++) {
+        JwObj(w);
+        JwKH(w, "handle", v.lock[i].handle);
+        JwKH(w, "item", v.lock[i].item);
+        JwKS(w, "name", v.lock[i].name);
+        JwKB(w, "enemy", v.lock[i].enemy);
+        JwKS(w, "verdict", GPMissileLockVerdict(i));
+        JwKey(w, "pos"); JwArr(w); for (int k = 0; k < 3; k++) JwF(w, v.lock[i].pos[k]); JwEndA(w);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    {
+        float left = 0.0f;
+        int watched = 0, tracked = 0, deflected = 0, released = 0, expired = 0;
+        const bool ok = GPMissileDeflectStats(&left, &watched, &tracked, &deflected, &released, &expired);
+        JwKey(w, "deflect"); JwObj(w);
+        JwKB(w, "available", ok);
+        JwKF(w, "windowLeft", left);
+        JwKI(w, "watched", watched);
+        JwKI(w, "tracked", tracked);
+        JwKI(w, "deflected", deflected);
+        JwKI(w, "released", released);
+        JwKI(w, "expired", expired);
+        JwEnd(w);
+    }
+    {
+        GPMissileSoundView s;
+        const bool ok = GPMissileSoundGet(&s);
+        JwKey(w, "sounds"); JwObj(w);
+        JwKB(w, "available", ok);
+        JwKS(w, "mode", s.mode == GPMSND_GRAFT ? "graft" : s.mode == GPMSND_STANDIN ? "standin" : "off");
+        JwKI(w, "rdvBank", s.rdvBank);
+        JwKB(w, "graftActive", s.graftActive);
+        JwKB(w, "standins", s.standins);
+        JwKH(w, "lock", s.lock);
+        JwKH(w, "fire", s.fire);
+        JwKH(w, "boom", s.boom);
+        JwKH(w, "flight", s.flight);
+        JwKI(w, "scriptsSet", s.scriptsSet);
+        JwKI(w, "scriptsFound", s.scriptsFound);
+        JwKey(w, "graft"); SoundGraftJson(w);
+        JwEnd(w);
+    }
+    JwKey(w, "launcher"); JwObj(w);
+    JwKH(w, "ptr", v.launcher);
+    JwKI(w, "index", v.launcherIdx);
+    JwKH(w, "mode", v.lMode);
+    JwKH(w, "prevMode", v.lPrevMode);
+    JwKH(w, "item", v.lItem);
+    JwKH(w, "joint", v.lJoint);
+    JwKI(w, "state658", v.s658);
+    JwKI(w, "ammoMirror67C", v.s67C);
+    JwKF(w, "cooldown698", v.cooldown);
+    JwKI(w, "count720", v.s720);
+    JwKI(w, "targets754", v.s754);
+    JwKB(w, "owned", v.owned);
+    JwEnd(w);
+    JwKey(w, "goggle"); JwObj(w);
+    JwKH(w, "ptr", v.goggle);
+    JwKH(w, "mode", v.gMode);
+    JwKH(w, "item", v.gItem);
+    JwEnd(w);
+    JwKI(w, "firstActiveGadget", v.firstActive);
+    JwEnd(w);
+    return 0;
+}
+
 static int H_SettingsSet(GPRpcCall* c) {
     const char* sect = PStr(c, "section", 24);
     const char* key = PStr(c, "key", 40);
@@ -5083,11 +6191,17 @@ static int H_MemWrite(GPRpcCall* c) {
 // frame.capture (design 5): at Present, outside every scene: back buffer -> (MSAA resolve) -> 2:1 StretchRect chain ->
 // small DEFAULT-pool render target -> event query -> GetRenderTargetData -> system-memory surface -> BGRX8 rows into the
 // call's binary payload. The bridge encodes JPEG/PNG (System.Drawing); this DLL gets no new import.
+// vr.capture: the same chain with a part of the stereo eye texture as its first source (VrRenderCaptureSource: an AddRef'd
+// surface held for the CapShootSEH call only, never kept as capRt). Both sources: the output is cut to kMaxBin bytes (the
+// pipe's binary limit; a larger bin drops the bridge link).
 // ============================================================================================
 enum { CAP_IDLE = 0, CAP_HIDE, CAP_NOW, CAP_FENCE };
+enum { CAPSRC_BB = 0, CAPSRC_EYE = 1 };
 struct CapState {
     GPRpcCall* c; DWORD serial; int stage; int width; float crop[4]; bool overlay; bool overlayIn;
     DWORD t0, tFence; bool flushed; IDirect3DSurface9* capRt; UINT outW, outH, srcW, srcH; D3DFORMAT fmt; LONG frame;
+    int source; int part;                       // CAPSRC_*, VRCAP_* (vr.capture)
+    DWORD eyeStamp; bool eyeFresh; UINT eyeW, eyeH, eyeGen; // vr.capture: the eyes in the eye texture at the shot
 };
 static CapState g_cap;
 static volatile LONG g_capHide = 0;
@@ -5140,21 +6254,27 @@ static void CapFail(int code, const char* fmt, ...) {
     FinishFrom(c, CS_WAIT_FRAMES);
 }
 
+// crop = {x,y,w,h} fractions 0..1 (absent: the whole source). false = BadParam written.
+static bool CapParseCrop(GPRpcCall* c, float* crop) {
+    crop[0] = 0.0f; crop[1] = 0.0f; crop[2] = 1.0f; crop[3] = 1.0f;
+    const int cn = PNode(c, "crop");
+    if (cn < 0) return true;
+    static const char* const kC[4] = {"x", "y", "w", "h"};
+    for (int k = 0; k < 4; k++) {
+        const JNode* x = JN(&c->doc, JGet(&c->doc, cn, kC[k]));
+        if (!x || x->type != JT_NUM || !(x->d >= 0.0 && x->d <= 1.0)) return BadParam(c, "crop", "{x,y,w,h} fractions 0..1"), false;
+        crop[k] = (float)x->d;
+    }
+    if (crop[2] < 0.01f || crop[3] < 0.01f || crop[0] + crop[2] > 1.0001f || crop[1] + crop[3] > 1.0001f) return BadParam(c, "crop", "a rectangle inside 0..1"), false;
+    return true;
+}
+
 static int H_FrameCapture(GPRpcCall* c) {
     long long width = 960;
     bool overlay = false;
     if (!PInt(c, "width", 64, 1920, 960, &width) || !PBool(c, "overlay", false, &overlay)) return 0;
-    float crop[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-    const int cn = PNode(c, "crop");
-    if (cn >= 0) {
-        static const char* const kC[4] = {"x", "y", "w", "h"};
-        for (int k = 0; k < 4; k++) {
-            const JNode* x = JN(&c->doc, JGet(&c->doc, cn, kC[k]));
-            if (!x || x->type != JT_NUM || !(x->d >= 0.0 && x->d <= 1.0)) return BadParam(c, "crop", "{x,y,w,h} fractions 0..1"), 0;
-            crop[k] = (float)x->d;
-        }
-        if (crop[2] < 0.01f || crop[3] < 0.01f || crop[0] + crop[2] > 1.0001f || crop[1] + crop[3] > 1.0001f) return BadParam(c, "crop", "a rectangle inside 0..1"), 0;
-    }
+    float crop[4];
+    if (!CapParseCrop(c, crop)) return 0;
     if (g_cap.c) { CallError(c, E_BUSY, "a capture is already running"); JW* d = DataBegin(c); JwKI(d, "retryMs", 50); DataEnd(c); return 0; }
     memset(&g_cap, 0, sizeof(g_cap));
     g_cap.c = c; g_cap.serial = c->serial; g_cap.width = (int)width; g_cap.overlay = overlay; g_cap.t0 = GetTickCount(); g_cap.frame = g_frame;
@@ -5166,58 +6286,111 @@ static int H_FrameCapture(GPRpcCall* c) {
     return 1;
 }
 
-static int CapShootSEH(IDirect3DDevice9* dev) { // 1 = query issued, else -code
+// vr.capture (main thread at Present, like frame.capture): a part of the stereo eye texture, read at the next Present
+static int H_VrCapture(GPRpcCall* c) {
+    const char* part = PStr(c, "part", 8);
+    if (c->err) return 0;
+    int p = VRCAP_SBS;
+    if (part) {
+        if (!strcmp(part, "sbs")) p = VRCAP_SBS;
+        else if (!strcmp(part, "left")) p = VRCAP_LEFT;
+        else if (!strcmp(part, "right")) p = VRCAP_RIGHT;
+        else return BadParam(c, "part", "one of sbs, left, right"), 0;
+    }
+    long long width = 960;
+    if (!PInt(c, "width", 64, 1920, 960, &width)) return 0;
+    float crop[4];
+    if (!CapParseCrop(c, crop)) return 0;
+    if (!g_vr.cfg.enabled) { CallError(c, E_STATE, "VR is off ([VR] Enabled=0)"); return 0; }
+    if (g_cap.c) { CallError(c, E_BUSY, "a capture is already running"); JW* d = DataBegin(c); JwKI(d, "retryMs", 50); DataEnd(c); return 0; }
+    memset(&g_cap, 0, sizeof(g_cap));
+    g_cap.c = c; g_cap.serial = c->serial; g_cap.width = (int)width; g_cap.t0 = GetTickCount(); g_cap.frame = g_frame;
+    for (int k = 0; k < 4; k++) g_cap.crop[k] = crop[k];
+    g_cap.source = CAPSRC_EYE;
+    g_cap.part = p;
+    g_cap.stage = CAP_NOW; // no overlay hide: ImGui never draws into the eye texture
+    SCpy(c->stageName, sizeof(c->stageName), "frames");
+    return 1;
+}
+
+// 1 = query issued, else -code. eye == NULL: the back buffer (frame.capture). eye != NULL (vr.capture): that surface takes
+// the role of the back buffer `bb` everywhere below (first source, never kept as the result) and eyeRc is its part; the
+// caller holds its reference and releases it after this call.
+static int CapShootSEH(IDirect3DDevice9* dev, IDirect3DSurface9* eye, const RECT* eyeRc) {
     __try {
         if (dev->TestCooperativeLevel() != D3D_OK) return -1;
-        IDirect3DSurface9* bb = NULL;
+        const bool ownBb = eye == NULL;
+        IDirect3DSurface9* bb = eye;
         D3DSURFACE_DESC d;
-        if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return -2;
-        if (FAILED(bb->GetDesc(&d)) || (d.Format != D3DFMT_A8R8G8B8 && d.Format != D3DFMT_X8R8G8B8)) { bb->Release(); return -3; }
+        if (ownBb && (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)) return -2;
+        if (FAILED(bb->GetDesc(&d)) || (d.Format != D3DFMT_A8R8G8B8 && d.Format != D3DFMT_X8R8G8B8)) { if (ownBb) bb->Release(); return -3; }
         D3DCAPS9 caps;
         const bool linear = SUCCEEDED(dev->GetDeviceCaps(&caps)) &&
                             (caps.StretchRectFilterCaps & (D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR)) ==
                                 (D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR);
         const D3DTEXTUREFILTERTYPE filt = linear ? D3DTEXF_LINEAR : D3DTEXF_POINT;
-        RECT cur;
-        cur.left = (LONG)(g_cap.crop[0] * (float)d.Width);
-        cur.top = (LONG)(g_cap.crop[1] * (float)d.Height);
-        cur.right = cur.left + (LONG)(g_cap.crop[2] * (float)d.Width);
-        cur.bottom = cur.top + (LONG)(g_cap.crop[3] * (float)d.Height);
-        if (cur.right > (LONG)d.Width) cur.right = (LONG)d.Width;
-        if (cur.bottom > (LONG)d.Height) cur.bottom = (LONG)d.Height;
+        RECT part = {0, 0, (LONG)d.Width, (LONG)d.Height}; // the source part: the whole back buffer, or the eye part
+        if (!ownBb && eyeRc) {
+            part = *eyeRc;
+            if (part.left < 0) part.left = 0;
+            if (part.top < 0) part.top = 0;
+            if (part.right > (LONG)d.Width) part.right = (LONG)d.Width;
+            if (part.bottom > (LONG)d.Height) part.bottom = (LONG)d.Height;
+            if (part.right <= part.left || part.bottom <= part.top) return -4;
+        }
+        const UINT pw = (UINT)(part.right - part.left), ph = (UINT)(part.bottom - part.top);
+        RECT cur; // the crop inside the part
+        cur.left = part.left + (LONG)(g_cap.crop[0] * (float)pw);
+        cur.top = part.top + (LONG)(g_cap.crop[1] * (float)ph);
+        cur.right = cur.left + (LONG)(g_cap.crop[2] * (float)pw);
+        cur.bottom = cur.top + (LONG)(g_cap.crop[3] * (float)ph);
+        if (cur.right > part.right) cur.right = part.right;
+        if (cur.bottom > part.bottom) cur.bottom = part.bottom;
         UINT cw = (UINT)(cur.right - cur.left), ch = (UINT)(cur.bottom - cur.top);
-        if (cw < 8 || ch < 8) { bb->Release(); return -4; }
+        if (cw < 8 || ch < 8) { if (ownBb) bb->Release(); return -4; }
         UINT outW = (UINT)g_cap.width < cw ? (UINT)g_cap.width : cw;
         UINT outH = (UINT)((double)outW * (double)ch / (double)cw + 0.5);
         if (outH < 1) outH = 1;
+        if ((unsigned long long)outW * outH * 4 > (unsigned long long)kMaxBin) { // the pipe's binary limit (both sources)
+            outW = (UINT)floor(sqrt((double)kMaxBin / 4.0 * (double)cw / (double)ch));
+            if (outW < 1) outW = 1;
+            outH = (UINT)((double)outW * (double)ch / (double)cw + 0.5);
+            if (outH < 1) outH = 1;
+            while (outW > 1 && (unsigned long long)outW * outH * 4 > (unsigned long long)kMaxBin) {
+                outW--;
+                outH = (UINT)((double)outW * (double)ch / (double)cw + 0.5);
+                if (outH < 1) outH = 1;
+            }
+        }
         IDirect3DSurface9* src = bb;
         UINT srcSW = d.Width, srcSH = d.Height; // full size of the surface `src`
         if (d.MultiSampleType != D3DMULTISAMPLE_NONE) { // resolve first (StretchRect from MSAA needs a full-size, same-rect copy)
             IDirect3DSurface9* res = RtGet(dev, d.Width, d.Height, d.Format, NULL);
-            if (!res || FAILED(dev->StretchRect(bb, NULL, res, NULL, D3DTEXF_NONE))) { bb->Release(); return -5; }
+            if (!res || FAILED(dev->StretchRect(bb, NULL, res, NULL, D3DTEXF_NONE))) { if (ownBb) bb->Release(); return -5; }
             src = res;
         }
         while (cw / 2 >= outW && ch / 2 >= 1 && cw / 2 >= 8) { // 2:1 bilinear halving = box filter
             const UINT nw = cw / 2, nh = ch / 2 > 0 ? ch / 2 : 1;
             IDirect3DSurface9* dst = RtGet(dev, nw, nh, d.Format, src);
-            if (!dst || FAILED(dev->StretchRect(src, &cur, dst, NULL, filt))) { bb->Release(); return -6; }
+            if (!dst || FAILED(dev->StretchRect(src, &cur, dst, NULL, filt))) { if (ownBb) bb->Release(); return -6; }
             src = dst;
             srcSW = nw; srcSH = nh;
             cur.left = 0; cur.top = 0; cur.right = (LONG)nw; cur.bottom = (LONG)nh;
             cw = nw; ch = nh;
         }
         // review 2026-11-10: when the halving chain already ended at the output size (3840 -> 1920 -> 960 for width 960),
-        // that surface IS the result: no StretchRect onto itself. The back buffer itself is never kept (it flips at Present).
+        // that surface IS the result: no StretchRect onto itself. The first source (back buffer or eye surface) is never
+        // kept: the back buffer flips at Present, and a Reset releases the eye texture.
         IDirect3DSurface9* fin = NULL;
         if (src != bb && cw == outW && ch == outH && cur.left == 0 && cur.top == 0 && srcSW == cw && srcSH == ch) fin = src;
         else {
             fin = RtGet(dev, outW, outH, d.Format, src);
-            if (!fin || fin == src || FAILED(dev->StretchRect(src, &cur, fin, NULL, filt))) { bb->Release(); return -7; }
+            if (!fin || fin == src || FAILED(dev->StretchRect(src, &cur, fin, NULL, filt))) { if (ownBb) bb->Release(); return -7; }
         }
-        bb->Release();
+        if (ownBb) bb->Release();
         if (!g_capQ && FAILED(dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_capQ))) g_capQ = NULL;
         if (g_capQ) g_capQ->Issue(D3DISSUE_END);
-        g_cap.capRt = fin; g_cap.outW = outW; g_cap.outH = outH; g_cap.srcW = d.Width; g_cap.srcH = d.Height; g_cap.fmt = d.Format;
+        g_cap.capRt = fin; g_cap.outW = outW; g_cap.outH = outH; g_cap.srcW = pw; g_cap.srcH = ph; g_cap.fmt = d.Format;
         g_cap.tFence = GetTickCount();
         g_cap.flushed = false;
         return 1;
@@ -5260,12 +6433,34 @@ void GPRpcCapturePresent(IDirect3DDevice9* dev) {
     if (GetTickCount() - g_cap.t0 > 2300) { CapFail(E_TIMEOUT, "capture did not finish in time (device busy?)"); return; }
     if (g_cap.stage == CAP_HIDE) { g_cap.stage = CAP_NOW; return; } // the next render skips the overlay; capture it at the next Present
     if (g_cap.stage == CAP_NOW) {
-        const int r = CapShootSEH(dev);
+        // vr.capture: an AddRef'd surface of the eye texture and the part's rectangle, held for the CapShootSEH call only
+        IDirect3DSurface9* eye = NULL;
+        RECT eyeRc = {0, 0, 0, 0};
+        const bool vr = g_cap.source == CAPSRC_EYE;
+        if (vr) {
+            char why[160] = "";
+            DWORD stamp = 0;
+            bool fresh = false;
+            const bool ok = VrRenderCaptureSource(dev, g_cap.part, &eye, &eyeRc, &stamp, &fresh, why, sizeof(why));
+            if (!ok || !eye) {
+                if (eye) eye->Release();
+                CapFail(E_STATE, "vr.capture: %s", why[0] ? why : "no eye texture yet");
+                return;
+            }
+            g_cap.eyeStamp = stamp;
+            g_cap.eyeFresh = fresh;
+            g_cap.eyeW = g_vr.stereo.eyeW; // main thread: the writer of g_vr.stereo
+            g_cap.eyeH = g_vr.stereo.eyeH;
+            g_cap.eyeGen = g_vr.stereo.eyeGen;
+        }
+        const int r = CapShootSEH(dev, eye, vr ? &eyeRc : NULL);
+        if (eye) eye->Release();
         InterlockedExchange(&g_capHide, 0);
         if (r != 1) {
             static const char* const kWhy[10] = {"", "device lost / not cooperative", "GetBackBuffer failed", "back buffer format is not A8R8G8B8 / X8R8G8B8",
                                                  "crop too small", "MSAA resolve failed", "StretchRect failed", "final StretchRect failed", "", "exception"};
-            CapFail(E_STATE, "capture: %s", kWhy[-r < 10 ? -r : 9]);
+            const char* why = vr && r == -3 ? "eye texture format is not A8R8G8B8 / X8R8G8B8" : kWhy[-r < 10 ? -r : 9];
+            CapFail(E_STATE, "%s: %s", vr ? "vr.capture" : "capture", why);
             return;
         }
         g_cap.stage = CAP_FENCE;
@@ -5294,13 +6489,20 @@ void GPRpcCapturePresent(IDirect3DDevice9* dev) {
         JwKI(w, "h", g_cap.outH);
         JwKI(w, "stride", g_cap.outW * 4);
         JwKS(w, "format", "BGRX8");
-        JwKI(w, "srcW", g_cap.srcW);
+        JwKI(w, "srcW", g_cap.srcW); // the source part: the back buffer, or the eye-texture part of vr.capture
         JwKI(w, "srcH", g_cap.srcH);
+        if (g_cap.source == CAPSRC_EYE) {
+            JwKS(w, "part", g_cap.part == VRCAP_LEFT ? "left" : g_cap.part == VRCAP_RIGHT ? "right" : "sbs");
+            JwKey(w, "eye"); JwObj(w);
+            JwKI(w, "w", g_cap.eyeW); JwKI(w, "h", g_cap.eyeH); JwKI(w, "gen", g_cap.eyeGen); JwKI(w, "stamp", g_cap.eyeStamp);
+            JwKB(w, "fresh", g_cap.eyeFresh);
+            JwEnd(w);
+        }
         JwKey(w, "crop"); JwObj(w); JwKF(w, "x", g_cap.crop[0]); JwKF(w, "y", g_cap.crop[1]); JwKF(w, "w", g_cap.crop[2]); JwKF(w, "h", g_cap.crop[3]); JwEnd(w);
         JwKI(w, "frame", g_frame);
         JwKI(w, "flow", GameFlowId());
         JwKH(w, "map", Rd(kMapHash));
-        JwKB(w, "overlay", g_cap.overlayIn);
+        if (g_cap.source == CAPSRC_BB) JwKB(w, "overlay", g_cap.overlayIn);
         JwKI(w, "ms", GetTickCount() - g_cap.t0);
         JwKB(w, "bin", true);
         JwEnd(w);
@@ -6249,6 +7451,37 @@ static const RpcMethod* Methods(int* n) {
     {"status", "GPigMAN health: version, signatures, features, MCP switches, cached flow/map",
      "Answered by the pipe thread, also while the game is loading. features[] lists every feature gate with the reason when refused.",
      P_NONE, "{gpigVersion, exeTs, sigs, features[], tickHooked, overlay, mcp, cached{flow,map,ageMs}, tap, calls}", RK_READ, RT_PIPE, -1, 0, 1000, H_Status},
+    {"vr.status", "VR: config, gates, D3D9Ex device, size lock / switch, address space, last probe, stereo, tick timing, headset session, VR mode, VR limiter, head pose, Mooch steering, first person",
+     "Pipe thread: answers also while the game loads or runs its device recovery. Read-only: Enter / Exit VR, recentre, size "
+     "switches, the probe and stereo on / off are user-only (overlay Settings > VR). stereo = the dual-eye loop: state + why, "
+     "patch sites R1..R7, fix site FL1 (FlareEyeFix: lens flares per eye), eye texture, frame counters, projection + "
+     "self-test / asymmetry check, culling fov, R7 world pass, "
+     "desktop mirror, timings (ms), logs. tick = per-second window on the Ex device (stereo on or off): ticks/s, limiter rate, "
+     "and per part (update, render, present, proxyPresent, texCreate, texRelease, lock, unlock) calls and ms per second, per "
+     "call and per tick. xr = the OpenXR session (phase, state, runtime, views, D3D11 device, swapchain, frame counters, "
+     "timings). mode = the VR mode controller (state, why, eye-size target, the limiter target [0x90C290]). loop = the VR "
+     "limiter at 0x6142FF (gate, armed, frames, rate, ms per frame part, eye waits, mirror busy, focus messages swallowed). "
+     "views = the head pose on the world camera (latches, pose writes, head position / forward, IPD, sep, fovs per eye, "
+     "cant, recentres, boomSource game / mooch / fp, fpKind fp / busy / frozen / none). mooch = the Mooch steering while "
+     "he flies in VR (state off / wait / "
+     "active / hold / releasing + why, signature gate, steer / view / shape, head yaw and pitch, the VR-owned yaw B "
+     "(bodyYawDeg), heading / climb targets, Mooch's flight task, the camera rig, the cursor stick and its pin, mouse "
+     "deltas, chase eye, release, counters; degrees, climb positive). fp = first-person Darwin (state off / active / busy / "
+     "frozen / boom / cutscene / loading / mooch + why, signature gate with the all-fours stop rows, owner{Darwin, "
+     "handler, camera / controller mode, motor functions with their modes}, stance{gate, wanted upright / fours, method, "
+     "GPigMove / GPigDash modes, blocked, boost, postBoost, stick, timer, rule counters, the stay-stopped choice, the "
+     "all-fours stop hold (held, why not, holds, clip-end bytes cleared / put back), zero-stick sprint holds, toggles "
+     "cleared by a boost}, eye{source, targets, eased height / forward, root height raw / filtered, anchor, eye, casts and "
+     "free lengths}, yaw{B, head yaw / pitch, adoptions}, rig{writes, shrink}, hide{count, gadget vtables, darwinCond, "
+     "items[{item, joint}]}, blink, faults; degrees, world units). Also with [VR] Enabled=0 while FpStanceFlatTest=1 (stance "
+     "only). body = Darwin's visible body (state off / idle / active / flat + why, the signature gate, parts mask / edit / "
+     "shadow / flat, sites O1 / SH / W2 stock / ours / foreign, mode and wanted mode, shadow, darwinEntry stock / hidden / "
+     "drawn, Darwin / renderer / instance / geometry, model{ok, why, the 6 segment hashes, head subtree and neck bone, arm "
+     "subtrees}, bones{count, joint bones}, passEnable, buildPass 12 / 18, cpuSegs, mask{bits, passes, wipes, fallbacks, "
+     "skips}, edits{set, writes, restores, o1Wraps, changedOnRestore, skips, backstops}, shadowWrap{want, passes, masked, "
+     "gadgets, wipes}, gadgetsShown, eye{forward, fours}, flat{on, writes, why}, debug{mask, bone}, faults).",
+     P_OBJ("\"section\":{\"type\":\"string\",\"enum\":[\"all\",\"config\",\"d3d9\",\"size\",\"va\",\"probe\",\"stereo\",\"tick\",\"xr\",\"mode\",\"loop\",\"views\",\"mooch\",\"fp\",\"body\"]}", ""),
+     "{enabled, config{...}, gates[], d3d9{...}, size{...}, va{...}, probe{...}, stereo{...}, tick{...}, xr{...}, mode{...}, loop{...}, views{...}, mooch{...}, fp{...}, body{...}}", RK_READ, RT_PIPE, -1, RF_BIGRESULT, 1000, H_VrStatus},
     // ---- observe ----
     {"state.get", "Game state now: flow, map, menu, player summary, focus, running jobs, camera",
      "Read at the Present hook (main thread). flow 3 = Game, 4 = Pause, 2 = Loading, 0x10 = front end. jobs = multi-tick actions in progress.",
@@ -6318,10 +7551,19 @@ static const RpcMethod* Methods(int* n) {
            "\"depthMax\":{\"type\":\"integer\",\"minimum\":0},\"max\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}", ""),
      "{head, dropped, installed, offThread, recs[{seq, frame, t, idx, typeName, msg, path, depth, r}]}", RK_READ, RT_PIPE, GF_MSGTAP, RF_BIGRESULT, 1000, H_MsgsPoll},
     {"frame.capture", "Screenshot of the game (BGRX8 pixels, the bridge returns an image)",
-     "overlay:false (default) hides GPigMAN's overlay for one frame. width 64..1920 (default 960), crop = {x,y,w,h} fractions.",
+     "overlay:false (default) hides GPigMAN's overlay for one frame. width 64..1920 (default 960), crop = {x,y,w,h} fractions; "
+     "the width is lowered so that w x h x 4 stays within the 16 MiB pipe limit.",
      P_OBJ("\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":1920},\"overlay\":{\"type\":\"boolean\"},"
            "\"crop\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"}}}", ""),
      "{w, h, stride, format:BGRX8, srcW, srcH, crop, frame, flow, map, overlay, ms, bin:true} + pixels", RK_READ, RT_CAPTURE, GF_OVERLAY, 0, 2500, H_FrameCapture},
+    {"vr.capture", "Image of the stereo eye texture (left | right, BGRX8 pixels, the bridge returns an image)",
+     "part sbs (default) | left | right; width 64..1920 (default 960); crop = {x,y,w,h} fractions of the part; the width is "
+     "lowered so that w x h x 4 stays within the 16 MiB pipe limit. Read-only.",
+     P_OBJ("\"part\":{\"type\":\"string\",\"enum\":[\"sbs\",\"left\",\"right\"]},\"width\":{\"type\":\"integer\",\"minimum\":64,"
+           "\"maximum\":1920},\"crop\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
+           "\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"}}}", ""),
+     "{w, h, stride, format:BGRX8, srcW, srcH, part, eye{w,h,gen,stamp,fresh}, crop, frame, flow, map, ms, bin:true} + pixels",
+     RK_READ, RT_CAPTURE, -1, 0, 2500, H_VrCapture},
     // ---- act ----
     {"focus.set", "Focus a target (it glows; the overlay's Target tab and the assistant share this focus)", "Flow 3/4. Every action acts on the focus only, so focus first.",
      P_OBJ(S_TARGET ",\"dry_run\":{\"type\":\"boolean\"}", "\"target\""), "{focused, t, fp, ...}", RK_ACT, RT_PRESENT, GF_PANEL_TRIG, RF_DRYRUN, 1000, H_LockSet},
@@ -6366,11 +7608,62 @@ static const RpcMethod* Methods(int* n) {
     {"jump.undo", "Undo the last jump (8 deep)", "", P_OBJ(S_CONFIRM, ""), "{outcome, text, log[]}", RK_ACT, RT_TICK, GF_JUMPTO, RF_DRYRUN | RF_FLOW3, 4000, H_JumpUndo},
     {"noclip.toggle", "Noclip on / off (Darwin only)", "on omitted = toggle.", P_OBJ("\"on\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}", ""),
      "{outcome, text, log[]}", RK_ACT, RT_TICK, GF_NOCLIP, RF_DRYRUN | RF_FLOW3, 4000, H_Noclip},
+    {"rdv.drive", "Drive RDV on / off: Darwin drives the RDV vehicle on any map (in memory only); off also leaves the game's own RDV",
+     "on omitted = toggle. The tick loads IO_RDV on first use, creates the RDV task, gives 50 missile ammo and verifies within 10 "
+     "ticks (outcome started; the result lines are action events). on:false leaves this drive or the game's own RDV (m_rdv1 / "
+     "m_rdv2): vehicle removed, Darwin's shape, helmet and Saberlizer overlay back, RDV effects deleted. keep_on_death = the "
+     "respawn recreates the RDV (drive: experimental; leaving the game's RDV: false writes h+0x26D0 = 0). dry_run = the gate "
+     "verdict plus state / status / rdv (what a leave acts on: drive_rdv, game, none).",
+     P_OBJ("\"on\":{\"type\":\"boolean\"},\"keep_on_death\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}", ""),
+     "{outcome, text, log[]} | dry_run: {dryRun, wouldQueue, state, status, rdv}", RK_ACT, RT_TICK, -1, RF_DRYRUN | RF_FLOW3, 4000, H_RdvDrive},
+    {"missiles.hold", "Missiles on foot: hold / release the missile key (hold = lock on along the aim, release = fire)",
+     "Darwin fires the RDV's homing missiles on foot. on:true = the key is held: the next game ticks switch the launcher on "
+     "(the helmet stays) and lock on to living enemies under the aim (up to 4, one per tick, at most the missile ammo); it "
+     "stays held for 5 s after the last on:true. on:false = released: the next tick fires one missile per lock (no lock = "
+     "nothing; released:false = no hold to release). Only on:false fires: a hold that runs out, the [MCP] kill switch and the "
+     "user's Cancel in the Player tab drop the locks without firing. The lock and fire lines are action events; read "
+     "missiles.state for locks / ammo. Refused without ammo, in an RDV, as Mooch, while dying, under a control lock or in "
+     "noclip. dry_run = the gate verdict.",
+     P_OBJ("\"on\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}", "\"on\""),
+     "{outcome, released (on:false), text, state, locks, maxLocks, ammo, mcpHold, why, status} | dry_run: {dryRun, wouldHold | wouldRelease, ...}", RK_ACT, RT_PRESENT, -1,
+     RF_DRYRUN | RF_FLOW3, 1000, H_MissilesHold},
+    {"missiles.state", "Missiles on foot: state, locks, ammo, launcher and helmet gadget fields, deflects, sounds",
+     "Read-only. lockList[].verdict = what a missile hit does to the locked enemy (e.g. 'deflects from the front'; '' = takes "
+     "damage). deflect = the deflect guard's counters since its window opened. sounds: mode graft / standin / off "
+     "([Player] MissileSounds), rdvBank (1 loaded, 0 none, -1 not decided), graftActive, standins, the ids that play, and "
+     "graft{state, installed, node, origHdr, newHdr, sizes, src, sfx, waves, bytes, why}.", P_NONE,
+     "{available, state, locks, maxLocks, ammo, mcpHold, why, status, key, lockAny, ammoMax, lockList[{handle, item, name, enemy, "
+     "verdict, pos}], deflect{available, windowLeft, watched, tracked, deflected, released, expired}, sounds{available, mode, "
+     "rdvBank, graftActive, standins, lock, fire, boom, flight, scriptsSet, scriptsFound, graft{state, installed, want, sigsOk, "
+     "node, curHdr, origHdr, newHdr, origSize, newSize, rows, builds, srcState, src, sfx, elements, waves, bytes, buf, bufBytes, "
+     "why}}, launcher{ptr, index, mode, prevMode, item, joint, state658, ammoMirror67C, cooldown698, count720, targets754, "
+     "owned}, goggle{ptr, mode, item}, firstActiveGadget}", RK_READ, RT_PRESENT, -1, 0, 1000, H_MissilesState},
+    {"sound.banks", "Sound banks: the audio bank list (bank, slot, state, header, sfx count) and the missile sound graft",
+     "Read-only. nodes[] in lookup order: the engine plays an sfx from the first node in state 4 (loaded) whose header holds "
+     "it. graft = true on the speech bank 0x2D500069 while its header is the grafted copy that adds the RDV missile sounds "
+     "([Player] MissileSounds graft).", P_NONE,
+     "{readable, bm, enabled, active, nodes[{order, node, bank, slot, state, base, header, headerSize, dataSize, sfx, voices, "
+     "gain, graft}], graft{...as missiles.state sounds.graft}}", RK_READ, RT_PRESENT, -1, 0, 1000, H_SoundBanks},
     {"settings.set", "Change one LIVE tuning option now (never saved; only rows settings.get marks assistant:true)",
      "Same applier and log as the Settings tab. Allowlist: FOV / HUD / menu safe area, frame limit + 120 fps fixes, camera "
-     "distance, jump distances, noclip speed / boost / exit, overlay scale + highlight. User-only (refused): [MCP], [Spawn] (the "
-     "spawner master switch), [Debug] (incl. the gforce_fix.log audit log), [Levels] Log, [Target] ExperimentalActions, "
-     "JumpConfirmDanger, the noclip exit / killzone blocks, BlockInput, keys, text, colours, restart / reset rows.",
+     "distance, jump distances, noclip speed / boost / exit, overlay scale + highlight, VR test fov / test eye distance / "
+     "culling margin / glow, sign text, refraction, projected decals and the same clear in both eyes (GlowEyeFix, "
+     "PolyEyeFix, RefractEyeFix, ProjEyeFix, FadeEyeFix), lens flare strength in eye mode (FlareAlphaVR), VR world "
+     "scale, the Mooch steering tuning (the two "
+     "choice rows by number: MoochPitchShape 0 catchup / 1 offset, MoochChaseYaw 0 view / 1 flight), the first-person "
+     "tuning (FpFoursAutoUpSec, FpEyeHeight, FpFoursEyeHeight, FpEyeForward, FpFoursEyeForward, FpStanceEaseSec, "
+     "FpEyeSmoothSec, FpLeanMax, FpLeanMaxUp, FpBlinkMs, FpBlinkJump, FpTurnGain, FpRigShrink, FpMoochHideDist), the body's "
+     "headless eye forward and the flat test's debug rows (FpBodyEyeForward, FpBodyDebugMask 0 .. 63, FpBodyDebugBone 0 .. "
+     "34 or 255 = off), the missiles' deflect "
+     "limits (MissileDeflectBounces / Homing / Life) and stand-in sound ids (MissileSoundLock / Fire / Boom / Flight: 0 or an "
+     "sfx id 0x2D7xxxxx). User-only (refused): "
+     "[MCP], [Spawn] (the spawner master switch), [Debug] (incl. the "
+     "gforce_fix.log audit log), [Levels] Log, [Target] ExperimentalActions, JumpConfirmDanger, the noclip exit / killzone "
+     "blocks, BlockInput, the other [VR] rows (device, size, probe, stereo on / off, desktop mirror, noise, lens "
+     "flares (FlaresInVR), MoochSteer, "
+     "MoochView, FirstPerson, FpUpright, the first-person choices, FpFoursClearOnBoost, FpPostBoostRun, FpStanceFlatTest, "
+     "FoursKey, FpBody, FpShadow, FpBodyJetpack, FpBodyFlatTest), MissileLockAny / MissileLockImmune / MissileSounds, keys, text, other choice lists, colours, restart / reset "
+     "rows.",
      P_OBJ("\"section\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"},\"dry_run\":{\"type\":\"boolean\"}",
            "\"section\",\"key\",\"value\""), "{outcome, value}", RK_ACT, RT_PRESENT, -1, RF_DRYRUN, 1000, H_SettingsSet},
     {"jobs.cancel", "Stop the running multi-tick jobs (Make dormant, experimental)", "= the Target tab's Cancel jobs.", P_NONE, "{dormantCancelled, experimentalCancelled}",
