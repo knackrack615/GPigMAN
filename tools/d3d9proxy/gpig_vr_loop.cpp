@@ -58,6 +58,7 @@ typedef DWORD(__fastcall* VrThis_t)(void* self, void* edx);            // app vt
 
 static const int kRateMin = 15, kRateMax = 240;
 static const DWORD kEyeWaitMs = 50;            // the eye texture's GPU wait per XR frame
+static const DWORD kPanelWaitMs = 20;          // the HUD target's GPU wait per XR frame (after the eye wait)
 static const double kStockPollMs = 1.0;        // stock pacing: at most one session poll / publish per millisecond
 
 // ============================================================================================
@@ -89,6 +90,7 @@ static char __fastcall VrHook_Limiter(void* app, void* edx);
 static VrLoopStatus s_ls;              // published to g_vr.loop
 static bool s_everArmed;               // F1 armed at least once in this run (detach restore, WM_DESTROY)
 static bool s_inFrame;                 // between a successful VrXrWaitFrame and VrXrSubmit
+static bool s_begun;                   // in that frame, VrXrBeginFrame succeeded (the render may write shared targets)
 static long long s_display;            // predicted display time of the XR frame in progress
 static DWORD s_frameStamp;             // frame stamp [0xAA75F0] of that frame (after the frame-stamp call)
 static bool s_prevVr;                  // the last limiter call ran an XR frame (the display-time delta is valid)
@@ -289,6 +291,7 @@ void VrLoopOnDetach() {
 }
 
 bool VrLoopInFrame() { return s_inFrame; }
+bool VrLoopRenderWindow() { return s_inFrame && s_begun; }
 
 bool VrLoopFrameTime(long long* displayTime, DWORD* stamp) {
     if (!s_inFrame) return false;
@@ -455,6 +458,7 @@ static char __fastcall VrHook_Limiter(void* app, void* edx) {
     }
     if (s_inFrame) { // the last XR frame left through an exception in a game call: its views are not this frame's
         s_inFrame = false;
+        s_begun = false;
         VrRenderFrameViews(NULL);
         VrBodyFrameEnd(); // the body unit's edits and masks back (backstop)
     }
@@ -537,14 +541,16 @@ static char __fastcall VrHook_Limiter(void* app, void* edx) {
     if (fnPresent) ((VrThis_t)fnPresent)((void*)xd, NULL); // XDisplay vt+0x34 0x6510A5 -> the device Present (D4 there)
     const LONGLONG tP1 = VrQpc();
     // 6. xrBeginFrame (after the D3D11 copy of the last frame finished reading the eye texture)
-    VrXrBeginFrame();
+    s_begun = VrXrBeginFrame();
     // 7. render, unless the game's device recovery is pending (as the stock tick body)
     DWORD appNow = 0;
     BYTE recovery = 1;
     if (VrRd32(kAppPtr, &appNow) > 0 && appNow) VrRd8(appNow + kOffRecovery, &recovery);
     const LONGLONG tR0 = VrQpc();
-    if (!recovery && fnRender) ((VrThis_t)fnRender)(app, NULL); // app vt+0x60: render
+    const bool renderRan = !recovery && fnRender != 0;
+    if (renderRan) ((VrThis_t)fnRender)(app, NULL); // app vt+0x60: render
     const LONGLONG tR1 = VrQpc();
+    VrHudEndRender(stamp, renderRan); // the HUD target's event query (after its composite)
     // 8. the eye texture's GPU work (event query) and the views of its render
     VrXrSubmitIn in;
     memset(&in, 0, sizeof(in));
@@ -556,11 +562,17 @@ static char __fastcall VrHook_Limiter(void* app, void* edx) {
         else s_ls.eyesMissing++;
     }
     if (!fs.shouldRender) in.eyes = false;
+    // the HUD panel (its own GPU wait) and the head pose for world-locked placement
+    in.renderRan = renderRan;
+    in.head = early;
+    in.projHoldMs = g_vr.cfg.projHoldMs;
+    VrHudPanelState(stamp, renderRan, kPanelWaitMs, &in.hud);
     // 9. submit: the copy into the swapchain and xrEndFrame (projection layer, hold or none)
     VrXrSubmit(&in);
     const LONGLONG tS1 = VrQpc();
     // 10. end of the frame; F3: the stock limiter's deadline = the current QPC (a stock call after this ticks at once)
     s_inFrame = false;
+    s_begun = false;
     VrRenderFrameViews(NULL);
     VrBodyFrameEnd(); // backstop: no body edit or mask survives into the next update
     if (VrWrApp((DWORD)app, false, 0, true, tS1) < 0) VrLoopFault("deadline write");

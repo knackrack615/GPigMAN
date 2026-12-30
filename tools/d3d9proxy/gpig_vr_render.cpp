@@ -376,6 +376,9 @@ static bool s_flUse;
 static double s_flTan[8];              // R6 of this render: left eye tan l r u d, right eye tan l r u d ...
 static double s_flSep;                 // ... the eye separation ...
 static DWORD s_flTanStamp;             // ... and the frame stamp of that R6
+static float s_hmV[16], s_hmM[16];     // R6 of this render: the mono view 0x99B1D0 and view-projection 0x99B310 ...
+static double s_hmOff[2];              // ... the pixel offset [0x99B5F0] / [0x99B5F4] ...
+static DWORD s_hmStamp;                // ... and its frame stamp (the HUD eye markers, VrRenderHudEyePx)
 
 // eye separation (R10)
 static bool s_sepActive;               // [0x90CDDC] holds the value R6 wrote (s_sepWrittenBits)
@@ -1396,6 +1399,19 @@ static int VrSepSwap(DWORD bits, DWORD* prev) {
     }
 }
 
+// SEH: the mono camera after the world builder (R6), kept for the HUD eye markers
+static int VrHmReads() {
+    __try {
+        memcpy(s_hmV, (const void*)kFlV, sizeof(s_hmV));
+        memcpy(s_hmM, (const void*)kFlM, sizeof(s_hmM));
+        s_hmOff[0] = (double)(int)Rd(kPixOff);
+        s_hmOff[1] = (double)(int)Rd(kPixOff + 4);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 static void VrP1(void* cam) {
     s_st.p1Calls++;
     if (!s_armed || s_faulted) return;
@@ -1470,6 +1486,9 @@ static void VrP1(void* cam) {
     memcpy(s_flTan + 4, tr, sizeof(tr));
     s_flSep = sep;
     s_flTanStamp = in.stamp;
+    // the mono camera of this render for the HUD eye markers (VrRenderHudEyePx)
+    if (VrHmReads() < 0) { VrFault("PostBuilder"); return; }
+    s_hmStamp = in.stamp;
     s_st.ipdMm = ipd;
     s_st.worldScale = VrCfgWorldScale();
     memcpy(s_st.fov, fov, sizeof(fov));
@@ -2435,6 +2454,8 @@ static void VrEye1Post(void* wnd, LONGLONG t3) {
             s_st.validStamp = s_stamp;
             s_bbFresh = true;
             s_eyeValid = true;
+            // the screen fade and the brightness filter on both eyes (the HUD panel takes them out of the HUD pass)
+            VrHudEyePost(dev, s_eyeSurf, 2 * s_eyeW, s_eyeH);
             // XR frame: the event query after the pair's copies (VrRenderEyeWait waits on it before the D3D11 side reads)
             if (s_eyeQ && VrLoopInFrame()) {
                 const HRESULT hq = s_eyeQ->Issue(D3DISSUE_END);
@@ -3102,6 +3123,105 @@ bool VrRenderEyeWait(DWORD stamp, DWORD timeoutMs, VrXrSubmitIn* out) {
     return true;
 }
 
+// ---- HUD eye markers (gpig_vr_hud.cpp) ----
+// Mono pixel of the world point X on this render's mono camera; false = at or behind the w = 0 plane
+static bool VrHmMono(const double X[3], double q[2]) {
+    const float* M = s_hmM;
+    const double cx = X[0] * M[0] + X[1] * M[4] + X[2] * M[8] + M[12];
+    const double cy = X[0] * M[1] + X[1] * M[5] + X[2] * M[9] + M[13];
+    const double cw = X[0] * M[3] + X[1] * M[7] + X[2] * M[11] + M[15];
+    if (!(cw > 1e-9)) return false;
+    q[0] = cx / cw - s_hmOff[0];
+    q[1] = cy / cw - s_hmOff[1];
+    return true;
+}
+
+int VrRenderHudEyePx(DWORD stamp, const float* P, const double a[2], double out[2][2]) {
+    if (!s_armed || s_faulted || s_hmStamp != stamp || s_flTanStamp != stamp || !s_eyeW || !s_eyeH) return 0;
+    const float* V = s_hmV;
+    if (!VrFlRigid(V)) return 0;
+    // the view axes and the eye from V (rows r.x u.x f.x / r.y u.y f.y / r.z u.z f.z / -eye.r -eye.u -eye.f)
+    const double r[3] = {V[0], V[4], V[8]}, u[3] = {V[1], V[5], V[9]}, f[3] = {V[2], V[6], V[10]};
+    double E[3];
+    for (int k = 0; k < 3; k++) E[k] = -(V[12] * r[k] + V[13] * u[k] + V[14] * f[k]);
+    // depth: P's view depth, or far enough that the eyes see no disparity
+    double D = 1e4;
+    if (P) {
+        D = (P[0] - E[0]) * f[0] + (P[1] - E[1]) * f[1] + (P[2] - E[2]) * f[2];
+        if (!(D > 1e-3) || !(D < 1e7)) return 0;
+    }
+    float Q[3];
+    if (!P && !a) return 0;
+    if (P && !a) { // the world point itself
+        for (int k = 0; k < 3; k++) Q[k] = P[k];
+    } else {
+        // the mono pixel of the direction (tx, ty, 1) is affine in tx, ty: solve it for the anchor a
+        double q00[2], q10[2], q01[2], X[3];
+        for (int k = 0; k < 3; k++) X[k] = E[k] + f[k];
+        if (!VrHmMono(X, q00)) return 0;
+        for (int k = 0; k < 3; k++) X[k] = E[k] + f[k] + r[k];
+        if (!VrHmMono(X, q10)) return 0;
+        for (int k = 0; k < 3; k++) X[k] = E[k] + f[k] + u[k];
+        if (!VrHmMono(X, q01)) return 0;
+        const double a0 = q10[0] - q00[0], a1 = q10[1] - q00[1], b0 = q01[0] - q00[0], b1 = q01[1] - q00[1];
+        const double det = a0 * b1 - b0 * a1, d0 = a[0] - q00[0], d1 = a[1] - q00[1];
+        if (!(fabs(det) >= 1e-9) || !(fabs(det) < 1e30)) return 0;
+        const double tx = (d0 * b1 - b0 * d1) / det, ty = (a0 * d1 - d0 * a1) / det;
+        if (!(fabs(tx) < 1e3) || !(fabs(ty) < 1e3)) return 0;
+        for (int k = 0; k < 3; k++) Q[k] = (float)(E[k] + D * (tx * r[k] + ty * u[k] + f[k]));
+    }
+    VrFlGeom g;
+    if (!VrFlGeomCalc(V, s_hmM, s_hmOff[0], s_hmOff[1], (double)s_eyeW, (double)s_eyeH, s_flTan, s_flSep, Q, &g)) return 0;
+    for (int e = 0; e < 2; e++) {
+        out[e][0] = g.pe[e][0];
+        out[e][1] = g.pe[e][1];
+    }
+    return 1;
+}
+
+int VrRenderEyePxPerTan(DWORD stamp, double ppt[2][2]) {
+    if (!s_armed || s_faulted || s_flTanStamp != stamp || !s_eyeW || !s_eyeH) return 0;
+    for (int e = 0; e < 2; e++) {
+        const double* T = s_flTan + 4 * e; // tan l, r, u, d
+        if (!(T[1] - T[0] > 1e-6) || !(T[2] - T[3] > 1e-6)) return 0;
+        ppt[e][0] = (double)s_eyeW / (T[1] - T[0]);
+        ppt[e][1] = (double)s_eyeH / (T[2] - T[3]);
+    }
+    return 1;
+}
+
+int VrRenderMonoAxes(double r[3], double u[3], double f[3], double E[3]) {
+    if (!s_armed || s_faulted || !s_hmStamp) return 0;
+    const float* V = s_hmV;
+    if (!VrFlRigid(V)) return 0;
+    for (int k = 0; k < 3; k++) {
+        r[k] = V[4 * k];
+        u[k] = V[4 * k + 1];
+        f[k] = V[4 * k + 2];
+    }
+    for (int k = 0; k < 3; k++) E[k] = -(V[12] * r[k] + V[13] * u[k] + V[14] * f[k]);
+    return 1;
+}
+
+IDirect3DSurface9* VrRenderEyeSurfFor(DWORD stamp, UINT* w, UINT* h) {
+    if (!s_armed || s_faulted || !s_eyeValid || !s_eyeSurf || s_st.validStamp != stamp) return NULL;
+    if (w) *w = s_eyeW;
+    if (h) *h = s_eyeH;
+    s_eyeSurf->AddRef();
+    return s_eyeSurf;
+}
+
+void VrRenderEyeReissue(DWORD stamp) {
+    if (!s_eyeQ || s_eyeQStamp != stamp || !VrLoopInFrame()) return;
+    const HRESULT hq = s_eyeQ->Issue(D3DISSUE_END);
+    if (FAILED(hq)) {
+        VR_REL(s_eyeQ);
+        s_eyeQStamp = 0;
+        s_eyeQFailTick = GetTickCount() | 1;
+        VrQLog("vr-render: eye texture event query Issue failed (0x%08X): recreated within 5 s", (unsigned)hq);
+    }
+}
+
 void VrRenderRecenter() {
     s_view.recentrePending = true;
     s_viewLogPending = true;
@@ -3718,6 +3838,7 @@ static void VrArm(IDirect3DDevice9* dev) {
     s_flN = 0;
     s_flUse = false;
     s_flTanStamp = 0;
+    s_hmStamp = 0;
     s_stateOk = true;
     s_lastStateQpc = 0;
     s_lastStateHr = S_OK;
@@ -3921,6 +4042,11 @@ bool VrRenderCaptureSource(IDirect3DDevice9* dev, int part, IDirect3DSurface9** 
     if (surf) *surf = NULL;
     if (!surf || !rc || !stamp || !fresh) return VrWhy(why, cap, "bad arguments");
     if (!dev || dev != VrD3d9ExDevice()) return VrWhy(why, cap, "not the Ex device");
+    if (part == VRCAP_HUD) { // the HUD panel's target (gpig_vr_hud.cpp): no eye stamp
+        *stamp = 0;
+        *fresh = true;
+        return VrHudCaptureSource(surf, rc, why, cap);
+    }
     if (!s_armed) {
         char t[160];
         _snprintf_s(t, sizeof(t), _TRUNCATE, "stereo not armed: %s",

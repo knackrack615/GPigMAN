@@ -2801,6 +2801,76 @@ static void VrJsFp(JW* w, const VrFpStatus& f) {
     JwEnd(w);
 }
 // body (g_vr.body, Darwin's visible body: gpig_vr_body.cpp)
+// HUD panel: gpig_vr_hud.cpp (sites, target, fade / filter) + the XR quad fields of g_vr.xr
+static void VrJsHud(JW* w, const GPVrState& s) {
+    static const char* const kSite[VRPS_FOREIGN + 1] = {"stock", "ours", "foreign"};
+    static const char* const kSiteId[VRHU_N] = {"U1", "U2", "U3", "U4", "U5", "U6"};
+    const VrHudStatus& h = s.hud;
+    const VrXrStatus& x = s.xr;
+    JwObj(w);
+    JwKS(w, "state", VrHudStateName(h.state)); VR_JS(w, "why", h.why); JwKB(w, "latched", h.latched); JwKB(w, "flat", h.flat);
+    JwKey(w, "gate"); JwObj(w);
+    JwKB(w, "evaluated", h.gateDone); JwKB(w, "ok", h.gateOk); JwKB(w, "fade", h.fadeOk); JwKB(w, "filter", h.filterOk);
+    VR_JS(w, "why", h.gateWhy); JwKI(w, "sigs", h.sigs);
+    JwEnd(w);
+    JwKey(w, "sites"); JwObj(w);
+    for (int k = 0; k < VRHU_N; k++) JwKS(w, kSiteId[k], h.site[k] >= 0 && h.site[k] <= VRPS_FOREIGN ? kSite[h.site[k]] : "?");
+    JwEnd(w);
+    JwKey(w, "rt"); JwObj(w);
+    JwKI(w, "w", h.rtW); JwKI(w, "h", h.rtH); JwKI(w, "gen", h.rtGen); JwKH(w, "handle", h.rtHandle); JwKH(w, "hr", (DWORD)h.rtHr);
+    JwEnd(w);
+    JwKI(w, "binds", h.binds); JwKI(w, "frames", h.frames); JwKI(w, "backAfter2d", h.backAfter2d); JwKI(w, "rtNotBb", h.rtNotBb);
+    JwKI(w, "orphanBinds", h.orphanBinds); JwKI(w, "writeClosed", h.writeClosed); JwKI(w, "alphaForced", h.alphaForced);
+    JwKI(w, "unclassified", h.unclassified); JwKH(w, "lastUnclassifiedVt", h.lastUnclassifiedVt);
+    JwKey(w, "fade"); JwObj(w);
+    JwKF(w, "a", h.fadeA);
+    JwKey(w, "rgb"); JwArr(w); for (int k = 0; k < 3; k++) JwF(w, h.fadeRgb[k]); JwEndA(w);
+    JwKI(w, "rtApplied", h.fadeRtApplied); JwKI(w, "eyesApplied", h.fadeEyesApplied);
+    JwEnd(w);
+    JwKey(w, "filter"); JwObj(w);
+    JwKB(w, "on", h.filterOn);
+    JwKey(w, "f"); JwArr(w); for (int k = 0; k < 3; k++) JwF(w, h.filter[k]); JwEndA(w);
+    JwKI(w, "rtApplied", h.filterRtApplied); JwKI(w, "eyesApplied", h.filterEyesApplied);
+    JwEnd(w);
+    JwKey(w, "query"); JwObj(w); JwKI(w, "timeouts", h.queryTimeouts); JwKF(w, "waitMsMax", h.queryWaitMsMax); JwEnd(w);
+    JwKB(w, "shown", h.shown);
+    JwKey(w, "markers"); JwObj(w);
+    JwKB(w, "on", s.cfg.hudMarkersInEyes != 0); JwKB(w, "gateOk", h.mkGateOk); VR_JS(w, "gateWhy", h.mkGateWhy);
+    VR_JS(w, "why", h.mkWhy); JwKI(w, "lastN", h.mkLastN);
+    JwKI(w, "records", h.mkRecords); JwKI(w, "infRecords", h.mkInfRecords); JwKI(w, "overflow", h.mkOverflow);
+    JwKI(w, "deferred", h.mkDeferred); JwKI(w, "drawn", h.mkDrawn); JwKI(w, "noGeom", h.mkNoGeom);
+    JwKI(w, "composites", h.mkComposites); JwKI(w, "eyeLost", h.mkEyeLost);
+    JwKey(w, "rectPpt"); JwArr(w); JwF(w, h.mkRectPpt[0]); JwF(w, h.mkRectPpt[1]); JwEndA(w);
+    JwKey(w, "diag"); JwArr(w);
+    for (int i = 0; i < VR_MKDIAG_N; i++) {
+        const VrHudMkDiag& d = h.mkDiag[i];
+        if (!d.w) continue;
+        JwObj(w);
+        JwKH(w, "w", d.w); JwKH(w, "vt", d.vt); JwKH(w, "fn", d.fn);
+        JwKS(w, "kind", d.kind == 1 ? "note" : "disp"); JwKI(w, "why", d.why);
+        JwKI(w, "n", d.n); JwKI(w, "stamp", d.stamp);
+        JwKey(w, "out"); JwArr(w); JwF(w, d.out[0]); JwF(w, d.out[1]); JwEndA(w);
+        JwEnd(w);
+    }
+    JwEndA(w);
+    JwEnd(w);
+    JwKey(w, "xr"); JwObj(w);
+    JwKB(w, "viewSpace", x.viewOk); VR_JS(w, "viewWhy", x.viewWhy);
+    JwKS(w, "lock", x.hudLockNow == VRPL_HEAD ? "head" : x.hudLockNow == VRPL_WORLD ? "world" : "none");
+    JwKF(w, "yawDeg", x.hudYawDeg);
+    JwKey(w, "swap"); JwObj(w);
+    JwKI(w, "w", x.hudSwapW); JwKI(w, "h", x.hudSwapH); JwKI(w, "images", x.hudSwapImages); JwKI(w, "creates", x.hudSwapCreates);
+    JwEnd(w);
+    JwKB(w, "failed", x.hudFailed); VR_JS(w, "failWhy", x.hudWhy);
+    JwKB(w, "panelsLatched", x.panelsLatched); VR_JS(w, "panelsWhy", x.panelsWhy);
+    JwKI(w, "copies", x.hudCopies); JwKI(w, "openFails", x.hudOpenFails); JwKI(w, "layers", x.hudLayers);
+    JwKI(w, "heldLayers", x.hudHeldLayers); JwKI(w, "placements", x.hudPlacements); JwKI(w, "projOmitted", x.projOmitted);
+    JwKI(w, "endFailsWithPanels", x.endFailsWithPanels);
+    JwEnd(w);
+    JwKB(w, "faulted", h.faulted); VR_JS(w, "faultWhere", h.faultWhere);
+    JwEnd(w);
+}
+
 static void VrJsBody(JW* w, const VrBodyStatus& b) {
     static const char* const kSite[VRPS_FOREIGN + 1] = {"stock", "ours", "foreign"};
     static const char* const kPart[VRBP_N] = {"mask", "edit", "shadow", "flat"};
@@ -2916,7 +2986,7 @@ static int H_VrStatus(GPRpcCall* c) {
     if (c->err) return 0;
     // the section list: names are compared, never an index; the refusal text is built from the list
     static const char* const kSec[] = {"all", "config", "d3d9", "size", "va", "probe", "stereo", "tick", "xr", "mode", "loop",
-                                       "views", "mooch", "fp", "body"};
+                                       "views", "mooch", "fp", "body", "hud"};
     const int nSec = (int)(sizeof(kSec) / sizeof(kSec[0]));
     const char* want = sec ? sec : "all";
     bool known = false;
@@ -2951,6 +3021,7 @@ static int H_VrStatus(GPRpcCall* c) {
     if (VR_SEC("mooch")) { JwKey(w, "mooch"); VrJsMooch(w, s.mooch); }
     if (VR_SEC("fp")) { JwKey(w, "fp"); VrJsFp(w, s.fp); }
     if (VR_SEC("body")) { JwKey(w, "body"); VrJsBody(w, s.body); }
+    if (VR_SEC("hud")) { JwKey(w, "hud"); VrJsHud(w, s); }
 #undef VR_SEC
     JwEnd(w);
     return 0;
@@ -6295,7 +6366,8 @@ static int H_VrCapture(GPRpcCall* c) {
         if (!strcmp(part, "sbs")) p = VRCAP_SBS;
         else if (!strcmp(part, "left")) p = VRCAP_LEFT;
         else if (!strcmp(part, "right")) p = VRCAP_RIGHT;
-        else return BadParam(c, "part", "one of sbs, left, right"), 0;
+        else if (!strcmp(part, "hud")) p = VRCAP_HUD;
+        else return BadParam(c, "part", "one of sbs, left, right, hud"), 0;
     }
     long long width = 960;
     if (!PInt(c, "width", 64, 1920, 960, &width)) return 0;
@@ -6492,7 +6564,7 @@ void GPRpcCapturePresent(IDirect3DDevice9* dev) {
         JwKI(w, "srcW", g_cap.srcW); // the source part: the back buffer, or the eye-texture part of vr.capture
         JwKI(w, "srcH", g_cap.srcH);
         if (g_cap.source == CAPSRC_EYE) {
-            JwKS(w, "part", g_cap.part == VRCAP_LEFT ? "left" : g_cap.part == VRCAP_RIGHT ? "right" : "sbs");
+            JwKS(w, "part", g_cap.part == VRCAP_LEFT ? "left" : g_cap.part == VRCAP_RIGHT ? "right" : g_cap.part == VRCAP_HUD ? "hud" : "sbs");
             JwKey(w, "eye"); JwObj(w);
             JwKI(w, "w", g_cap.eyeW); JwKI(w, "h", g_cap.eyeH); JwKI(w, "gen", g_cap.eyeGen); JwKI(w, "stamp", g_cap.eyeStamp);
             JwKB(w, "fresh", g_cap.eyeFresh);
@@ -7556,10 +7628,10 @@ static const RpcMethod* Methods(int* n) {
      P_OBJ("\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":1920},\"overlay\":{\"type\":\"boolean\"},"
            "\"crop\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"}}}", ""),
      "{w, h, stride, format:BGRX8, srcW, srcH, crop, frame, flow, map, overlay, ms, bin:true} + pixels", RK_READ, RT_CAPTURE, GF_OVERLAY, 0, 2500, H_FrameCapture},
-    {"vr.capture", "Image of the stereo eye texture (left | right, BGRX8 pixels, the bridge returns an image)",
-     "part sbs (default) | left | right; width 64..1920 (default 960); crop = {x,y,w,h} fractions of the part; the width is "
+    {"vr.capture", "Image of the stereo eye texture (left | right) or the HUD panel picture (BGRX8 pixels, the bridge returns an image)",
+     "part sbs (default) | left | right | hud (the HUD panel target: premultiplied colour over black; needs a headset session or [VR] PanelFlatTest=1); width 64..1920 (default 960); crop = {x,y,w,h} fractions of the part; the width is "
      "lowered so that w x h x 4 stays within the 16 MiB pipe limit. Read-only.",
-     P_OBJ("\"part\":{\"type\":\"string\",\"enum\":[\"sbs\",\"left\",\"right\"]},\"width\":{\"type\":\"integer\",\"minimum\":64,"
+     P_OBJ("\"part\":{\"type\":\"string\",\"enum\":[\"sbs\",\"left\",\"right\",\"hud\"]},\"width\":{\"type\":\"integer\",\"minimum\":64,"
            "\"maximum\":1920},\"crop\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
            "\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"}}}", ""),
      "{w, h, stride, format:BGRX8, srcW, srcH, part, eye{w,h,gen,stamp,fresh}, crop, frame, flow, map, ms, bin:true} + pixels",

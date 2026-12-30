@@ -854,6 +854,7 @@ void VrD3d9OnDetach() {
     VrMoochOnDetach();  // Mooch steering: rig levelled, cursor centred and the pin dropped while held (memory writes)
     VrFpOnDetach();     // first person: hidden items and the XGameWnd tunables back where ours (memory writes)
     VrBodyOnDetach();   // visible body: bone edits, masks and patch sites back where ours (memory writes)
+    VrHudOnDetach();    // HUD panel: the walker callback and EndFrame slot back where ours, the fade alpha back
     VrRenderOnDetach(); // stereo patch bytes, the eye separation, the noise bit, the builder slot back where ours
     DWORD cur = 0;
     if (s_tkHooked) { // the app vtable slots back where they hold the timing hooks
@@ -941,6 +942,7 @@ static void VrOnRecreate() {
     VrLog("vr-d3d9: D6 device recreate (lock %s)", g_vr.size.lock ? "on" : "off");
     VrShareDrop("device recreate");
     VrRenderOnDeviceGone("device recreate"); // stereo disarmed, eye texture released (re-arms on the new device)
+    VrHudOnDeviceGone("device recreate");    // HUD panel disarmed, target released (re-arms on the new device)
     VrUpReleaseAll("device recreate");       // upload pool and flights (their textures hold the old device)
     s_dev = NULL;
     bool dropped = false;
@@ -2812,6 +2814,7 @@ static void VrSwitchResult(int level, UINT w, UINT h, HRESULT firstHr) {
 HRESULT VrD3d9Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp, VrResetFn oReset) {
     if (!pp) {
         VrRenderPreReset();
+        VrHudPreReset();
         GPig_PreReset(dev);
         const HRESULT hr0 = oReset(dev, pp);
         GPig_PostReset(dev, hr0);
@@ -2839,6 +2842,7 @@ HRESULT VrD3d9Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp, VrResetFn 
     VrShareDrop("Reset");
     VrUpReleaseAll("Reset"); // upload pool (system-memory textures + event queries) and flights
     VrRenderPreReset(); // eye texture and queries released; the next Present recreates them at the new size
+    VrHudPreReset();    // HUD target, its query and state block released (recreated at the next Present)
     GPig_PreReset(dev);
     HRESULT hr = E_FAIL, firstHr = S_OK;
     int okAt = -1;
@@ -3535,6 +3539,7 @@ static HRESULT VrMapPresent(HRESULT hr, bool onMain) {
     if (onMain) {
         VrShareDrop("device lost (hung / removed)");
         VrRenderOnDeviceGone("device lost (hung / removed)");
+        VrHudOnDeviceGone("device lost (hung / removed)");
     }
     return hr; // the game ignores it (only DEVICELOST is tested)
 }
@@ -3573,6 +3578,7 @@ static HRESULT STDMETHODCALLTYPE VrHook_Present(IDirect3DDevice9* dev, const REC
         VrFpFrame();        // first person: view state, B, rig writes, eye anchor, body plan, hide list, blink
         VrBodyFrame();      // visible body: restores, flat test, patch sites, status
         VrRenderFrame(dev); // stereo: arm / disarm, eye texture, timings, status
+        VrHudFrame(dev);    // HUD panel: gate, sites, target (headset session or PanelFlatTest)
     }
     HRESULT hr = S_OK;
     LONGLONG tPresent = 0;

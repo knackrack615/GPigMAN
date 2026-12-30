@@ -238,6 +238,7 @@ struct VrSes {
     XrSpace local, stage;                 // the reference spaces (stage: XR_NULL_HANDLE when not listed or not created)
     XrSpace app;                          // the app space: local or stage (s_xs.space)
     XrSpace frameSpace;                   // the app space fixed for the frame in progress (VrWaitBody .. VrSubmitBody)
+    XrSpace view;                         // VIEW space (HudLock=head; XR_NULL_HANDLE when refused)
     bool checkDue; XrTime checkAfter;     // a level check runs at the first frame whose display time is >= checkAfter
     bool checkWaitLogged;                 // a due check that could not locate LOCAL in STAGE is logged once
     XrEnvironmentBlendMode blend; long long format;
@@ -262,6 +263,20 @@ struct VrSes {
     bool dirty; DWORD pubTick, logTick;   // publish state changes at the next poll; window ends
     VrSesSums w1, w10;                    // about 1 s (status averages) and 10 s (log line)
     DWORD b10New, b10Held, b10None, b10CopyFails, b10ImgTimeouts; // counters at the start of the 10 s window
+    // HUD panel: its swapchain (the HUD target's size), the target as opened in D3D11, the last released image, the
+    // world-lock anchor (frame space) and the end-frame failure row with the quad
+    struct {
+        XrSwapchain sc; UINT n, w, h; ID3D11Texture2D* img[kImgMax];
+        bool failed;                      // refused / stuck: no quad until the target size changes
+        UINT failW, failH;
+        ID3D11Texture2D* shared; DWORD sharedHandle; UINT sharedGen;
+        DWORD badHandle; UINT badGen; bool badSeen;
+        bool released;                    // the swapchain holds a released image with a HUD picture
+        bool placed; XrSpace anchorSpace; float anchorP[3]; float anchorYaw;
+        DWORD lastShowTick; UINT recentreSeen; int lockSeen; UINT spaceSerialSeen;
+        bool sentLast;                    // the last frame sent the quad
+        UINT endFailRow;
+    } hud;
 };
 static VrSes s_ses;                       // owner: see s_owner
 static VrXrStatus s_xs;                   // owner: see s_owner; published to g_vr.xr
@@ -2244,6 +2259,13 @@ static bool VrStepSesSpace(VrXrCtx* c, const char** step) {
         if (s_ses.stage == XR_NULL_HANDLE) VrLog("vr-xr: xrCreateReferenceSpace(STAGE) -> %s: LOCAL only", VrXrRes(c, r, res, sizeof(res)));
     }
     s_xs.stageOk = s_ses.stage != XR_NULL_HANDLE;
+    s_ses.view = VrSesMakeSpace(c, XR_REFERENCE_SPACE_TYPE_VIEW, step, &r);
+    s_xs.viewOk = s_ses.view != XR_NULL_HANDLE;
+    if (!s_xs.viewOk) {
+        _snprintf_s(s_xs.viewWhy, sizeof(s_xs.viewWhy), _TRUNCATE, "xrCreateReferenceSpace(VIEW) -> %s: HudLock=head acts as world",
+                    VrXrRes(c, r, res, sizeof(res)));
+        VrLog("vr-xr: %s", s_xs.viewWhy);
+    }
     const bool canCheck = s_xs.stageOk && s_ses.fn.locateSpace;
     const UINT want = s_ses.cfg.space;
     s_ses.app = s_ses.local;
@@ -2352,6 +2374,8 @@ static bool VrStepSesQuery(void*, const char** step) {
 static bool VrStepSesFreeShared(void*, const char** step) {
     *step = "ID3D11Texture2D::Release (eye texture)";
     if (s_ses.shared) { s_ses.shared->Release(); s_ses.shared = NULL; }
+    *step = "ID3D11Texture2D::Release (HUD target)";
+    if (s_ses.hud.shared) { s_ses.hud.shared->Release(); s_ses.hud.shared = NULL; }
     return true;
 }
 
@@ -2367,9 +2391,16 @@ static bool VrStepSesDestroy(VrXrCtx* c, const char** step) {
         }
         s_ses.sc[i] = XR_NULL_HANDLE;
     }
-    XrSpace* spaces[2] = {&s_ses.stage, &s_ses.local};
+    if (s_ses.hud.sc != XR_NULL_HANDLE && f->destroySwapchain) {
+        *step = "xrDestroySwapchain (HUD)";
+        f->destroySwapchain(s_ses.hud.sc);
+        nsc++;
+    }
+    s_ses.hud.sc = XR_NULL_HANDLE;
+    s_ses.hud.released = false;
+    XrSpace* spaces[3] = {&s_ses.view, &s_ses.stage, &s_ses.local};
     int nsp = 0;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         if (*spaces[i] != XR_NULL_HANDLE && f->destroySpace) {
             *step = "xrDestroySpace";
             f->destroySpace(*spaces[i]);
@@ -3311,8 +3342,8 @@ static void VrSesSwapDestroy() {
     s_ses.lastValid = false;
 }
 
-// One swapchain w x h into slot (images enumerated). The result of the failing call, else XR_SUCCESS.
-static XrResult VrSesSwapMake(int slot, UINT w, UINT h) {
+// One swapchain w x h (images enumerated into img). The result of the failing call, else XR_SUCCESS.
+static XrResult VrSesSwapCreate(UINT w, UINT h, XrSwapchain* outSc, UINT* outN, ID3D11Texture2D** outImg) {
     XrSwapchainCreateInfo ci;
     memset(&ci, 0, sizeof(ci));
     ci.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
@@ -3351,10 +3382,15 @@ static XrResult VrSesSwapMake(int slot, UINT w, UINT h) {
         s_ses.fn.destroySwapchain(sc);
         return XR_FAILED(r) ? r : XR_ERROR_RUNTIME_FAILURE;
     }
-    s_ses.sc[slot] = sc;
-    s_ses.nImg[slot] = n;
-    for (uint32_t i = 0; i < n; i++) s_ses.img[slot][i] = im[i].texture;
+    *outSc = sc;
+    *outN = n;
+    for (uint32_t i = 0; i < n; i++) outImg[i] = im[i].texture;
     return XR_SUCCESS;
+}
+
+// One swapchain w x h into eye slot slot
+static XrResult VrSesSwapMake(int slot, UINT w, UINT h) {
+    return VrSesSwapCreate(w, h, &s_ses.sc[slot], &s_ses.nImg[slot], s_ses.img[slot]);
 }
 
 // The swapchain(s) for eye size w x h: one 2w x h, else two w x h. Kept while the eye size stays. false = none this frame;
@@ -3555,6 +3591,244 @@ static void VrSesHeldSpace() {
     VrLog("vr-xr: the held layer moved into the changed %s space", VrSpaceName(s_xs.space));
 }
 
+// ============================================================================================
+// HUD panel: one quad layer after the projection (gpig_vr_hud.cpp draws the target; premultiplied alpha)
+// ============================================================================================
+static void VrHudSwapDestroy() {
+    if (s_ses.hud.sc != XR_NULL_HANDLE) {
+        s_devCall = "xrDestroySwapchain (HUD)";
+        s_ses.fn.destroySwapchain(s_ses.hud.sc);
+    }
+    s_ses.hud.sc = XR_NULL_HANDLE;
+    s_ses.hud.n = s_ses.hud.w = s_ses.hud.h = 0;
+    memset(s_ses.hud.img, 0, sizeof(s_ses.hud.img));
+    s_ses.hud.released = false;
+}
+
+static void VrHudFail(UINT w, UINT h, const char* fmt, const char* a) {
+    s_ses.hud.failed = true;
+    s_ses.hud.failW = w;
+    s_ses.hud.failH = h;
+    s_xs.hudFailed = true;
+    _snprintf_s(s_xs.hudWhy, sizeof(s_xs.hudWhy), _TRUNCATE, fmt, a);
+    s_ses.dirty = true;
+    VrLog("vr-xr: HUD panel off until the HUD target size changes: %s", s_xs.hudWhy);
+}
+
+// The HUD target opened in D3D11 once per (handle, generation)
+static bool VrHudOpenShared(const VrXrPanelIn* p) {
+    if (s_ses.hud.shared && s_ses.hud.sharedHandle == p->handle && s_ses.hud.sharedGen == p->gen) return true;
+    if (s_ses.hud.badSeen && s_ses.hud.badHandle == p->handle && s_ses.hud.badGen == p->gen) return false;
+    if (s_ses.hud.shared) {
+        s_devCall = "ID3D11Texture2D::Release (HUD target)";
+        s_ses.hud.shared->Release();
+        s_ses.hud.shared = NULL;
+    }
+    ID3D11Texture2D* t = NULL;
+    s_devCall = "ID3D11Device::OpenSharedResource (HUD target)";
+    HRESULT hr = s_ses.d11.dev->OpenSharedResource((HANDLE)(UINT_PTR)p->handle, __uuidof(ID3D11Texture2D), (void**)&t);
+    if (SUCCEEDED(hr) && !t) hr = E_POINTER;
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC d;
+        memset(&d, 0, sizeof(d));
+        t->GetDesc(&d);
+        if (d.Width == p->w && d.Height == p->h && d.Format == DXGI_FORMAT_B8G8R8A8_UNORM && d.MipLevels == 1 &&
+            d.ArraySize == 1 && d.SampleDesc.Count == 1) {
+            s_ses.hud.shared = t;
+            s_ses.hud.sharedHandle = p->handle;
+            s_ses.hud.sharedGen = p->gen;
+            VrLog("vr-xr: HUD target opened (handle 0x%08X, generation %u, %ux%u)", (unsigned)p->handle, p->gen, d.Width, d.Height);
+            return true;
+        }
+        t->Release();
+        hr = E_INVALIDARG;
+    }
+    s_xs.hudOpenFails++;
+    s_ses.hud.badSeen = true;
+    s_ses.hud.badHandle = p->handle;
+    s_ses.hud.badGen = p->gen;
+    s_ses.dirty = true;
+    VrLog("vr-xr: HUD target (handle 0x%08X, generation %u) not opened: 0x%08X", (unsigned)p->handle, p->gen, (unsigned)hr);
+    return false;
+}
+
+// The copy of this frame's HUD picture into the HUD swapchain. true = a released image holds it.
+static bool VrHudCopy(const VrXrPanelIn* p) {
+    if (!s_ses.d11.ctx || !s_ses.d11.dev) return false;
+    if (s_ses.hud.failed) {
+        if (s_ses.hud.failW == p->w && s_ses.hud.failH == p->h) return false;
+        s_ses.hud.failed = false; // another size: try again
+        s_xs.hudFailed = false;
+        s_xs.hudWhy[0] = 0;
+    }
+    if (!VrHudOpenShared(p)) return false;
+    char res[96];
+    if (s_ses.hud.sc == XR_NULL_HANDLE || s_ses.hud.w != p->w || s_ses.hud.h != p->h) {
+        VrHudSwapDestroy();
+        if (p->w > s_xs.maxSwapW || p->h > s_xs.maxSwapH) {
+            char t[64];
+            _snprintf_s(t, sizeof(t), _TRUNCATE, "%ux%u above the runtime's swapchain limit", p->w, p->h);
+            VrHudFail(p->w, p->h, "%s", t);
+            return false;
+        }
+        const XrResult r = VrSesSwapCreate(p->w, p->h, &s_ses.hud.sc, &s_ses.hud.n, s_ses.hud.img);
+        if (XR_FAILED(r)) {
+            s_ses.hud.sc = XR_NULL_HANDLE;
+            VrHudFail(p->w, p->h, "xrCreateSwapchain: %s", VrSesRes(r, res, sizeof(res)));
+            return false;
+        }
+        s_ses.hud.w = p->w;
+        s_ses.hud.h = p->h;
+        s_xs.hudSwapW = p->w;
+        s_xs.hudSwapH = p->h;
+        s_xs.hudSwapImages = s_ses.hud.n;
+        s_xs.hudSwapCreates++;
+        s_ses.dirty = true;
+        VrLog("vr-xr: HUD swapchain %ux%u fmt %lld (%s), %u images", p->w, p->h, s_ses.format, s_xs.srgb ? "sRGB" : "linear",
+              s_ses.hud.n);
+        VrVaLog("HUD swapchain");
+    }
+    XrSwapchainImageAcquireInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
+    uint32_t ix = 0;
+    s_devCall = "xrAcquireSwapchainImage (HUD)";
+    XrResult r = s_ses.fn.acquireImage(s_ses.hud.sc, &ai, &ix);
+    if (XR_FAILED(r)) {
+        VrSesFrameErr("xrAcquireSwapchainImage (HUD)", r);
+        return false;
+    }
+    XrSwapchainImageWaitInfo wi;
+    memset(&wi, 0, sizeof(wi));
+    wi.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
+    wi.timeout = kImageWaitNs;
+    s_devCall = "xrWaitSwapchainImage (HUD)";
+    for (int t = 0; t < kImageWaitTries; t++) {
+        r = s_ses.fn.waitImage(s_ses.hud.sc, &wi);
+        if (r != XR_TIMEOUT_EXPIRED) break;
+    }
+    if (r == XR_TIMEOUT_EXPIRED || XR_FAILED(r)) { // an acquired image that is not ready cannot be released
+        VrSesNote(r, "xrWaitSwapchainImage (HUD)");
+        VrHudSwapDestroy();
+        VrHudFail(p->w, p->h, "xrWaitSwapchainImage: %s", r == XR_TIMEOUT_EXPIRED ? "no image in 1 s" : VrSesRes(r, res, sizeof(res)));
+        return false;
+    }
+    XrSwapchainImageReleaseInfo ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+    if (ix >= s_ses.hud.n || !s_ses.hud.img[ix]) {
+        VrSesFrameErr("xrAcquireSwapchainImage (HUD index)", XR_ERROR_RUNTIME_FAILURE);
+        s_devCall = "xrReleaseSwapchainImage (HUD)";
+        s_ses.fn.releaseImage(s_ses.hud.sc, &ri);
+        s_ses.hud.released = false; // the released image holds no HUD picture
+        return false;
+    }
+    D3D11_BOX b = {0, 0, 0, p->w, p->h, 1};
+    s_devCall = "ID3D11DeviceContext::CopySubresourceRegion (HUD)";
+    s_ses.d11.ctx->CopySubresourceRegion(s_ses.hud.img[ix], 0, 0, 0, 0, s_ses.hud.shared, 0, &b);
+    if (s_ses.copyQ) {
+        s_devCall = "ID3D11DeviceContext::End (copy fence)";
+        s_ses.d11.ctx->End(s_ses.copyQ);
+        s_ses.copyIssued = true;
+    }
+    s_devCall = "ID3D11DeviceContext::Flush";
+    s_ses.d11.ctx->Flush();
+    s_devCall = "xrReleaseSwapchainImage (HUD)";
+    r = s_ses.fn.releaseImage(s_ses.hud.sc, &ri);
+    if (XR_FAILED(r)) {
+        VrSesFrameErr("xrReleaseSwapchainImage (HUD)", r);
+        s_ses.hud.released = false;
+        return false;
+    }
+    s_ses.hud.released = true;
+    s_xs.hudCopies++;
+    return true;
+}
+
+// The head of early views: mean position, orientation normalize(q0 + s q1) (s = the sign of their dot product)
+static void VrHudHead(const VrXrViews& v, float q[4], float p[3]) {
+    const float* a = v.pose[0].q;
+    const float* b = v.pose[1].q;
+    const float s = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]) < 0.0f ? -1.0f : 1.0f;
+    float n = 0.0f;
+    for (int k = 0; k < 4; k++) { q[k] = a[k] + s * b[k]; n += q[k] * q[k]; }
+    n = sqrtf(n);
+    if (n > 1e-6f) for (int k = 0; k < 4; k++) q[k] /= n;
+    else { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; }
+    for (int k = 0; k < 3; k++) p[k] = v.posOk ? 0.5f * (v.pose[0].p[k] + v.pose[1].p[k]) : 0.0f;
+}
+
+// The quad of this frame (show and a released image), placed by its lock; false = no HUD quad this frame
+static bool VrHudPrepare(const VrXrSubmitIn* in, XrSpace frameSp, XrCompositionLayerQuad* q) {
+    const VrXrPanelIn* p = &in->hud;
+    if (!p->show || !p->handle || !p->w || !p->h || s_xs.panelsLatched) return false;
+    if (p->fresh) VrHudCopy(p);
+    if (s_owner != VRXO_DEVICE) return false;
+    if (s_ses.hud.sc == XR_NULL_HANDLE || !s_ses.hud.released) return false;
+    const UINT lockWant = p->lock == VRPL_HEAD && s_ses.view != XR_NULL_HANDLE ? VRPL_HEAD : VRPL_WORLD;
+    const float dist = p->dist, width = p->width, down = p->down;
+    const float height = width * (float)s_ses.hud.h / (float)s_ses.hud.w;
+    memset(q, 0, sizeof(*q));
+    q->type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+    q->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT; // premultiplied (no UNPREMULTIPLIED bit)
+    q->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q->subImage.swapchain = s_ses.hud.sc;
+    q->subImage.imageRect.offset.x = 0;
+    q->subImage.imageRect.offset.y = 0;
+    q->subImage.imageRect.extent.width = (int32_t)s_ses.hud.w;
+    q->subImage.imageRect.extent.height = (int32_t)s_ses.hud.h;
+    q->subImage.imageArrayIndex = 0;
+    q->size.width = width;
+    q->size.height = height;
+    const DWORD now = GetTickCount();
+    if (lockWant == VRPL_HEAD) {
+        q->space = s_ses.view;
+        q->pose.orientation.w = 1.0f;
+        q->pose.position.y = -down;
+        q->pose.position.z = -dist;
+    } else {
+        const char* why = NULL;
+        if (!s_ses.hud.placed) why = "first";
+        else if (s_ses.hud.lockSeen != (int)lockWant) why = "lock";
+        else if (s_ses.hud.recentreSeen != p->recentreSerial) why = "recentre";
+        else if (s_ses.hud.spaceSerialSeen != s_xs.spaceSerial || s_ses.hud.anchorSpace != frameSp) why = "space";
+        else if (!s_ses.hud.sentLast && now - s_ses.hud.lastShowTick >= 1000) why = "open";
+        if (why) {
+            float hq[4] = {0, 0, 0, 1}, hp[3] = {0, 0, 0};
+            if (in->head.ok) VrHudHead(in->head, hq, hp);
+            // forward f = R(q) (0, 0, -1); yaw psi = atan2(-f.x, -f.z) (kept when the head looks straight up / down)
+            const float fx = -2.0f * (hq[0] * hq[2] + hq[3] * hq[1]);
+            const float fz = -(1.0f - 2.0f * (hq[0] * hq[0] + hq[1] * hq[1]));
+            float psi = s_ses.hud.placed ? s_ses.hud.anchorYaw : 0.0f;
+            if (fx * fx + fz * fz >= 0.01f) psi = atan2f(-fx, -fz);
+            s_ses.hud.anchorYaw = psi;
+            memcpy(s_ses.hud.anchorP, hp, sizeof(hp));
+            s_ses.hud.anchorSpace = frameSp;
+            s_ses.hud.placed = true;
+            s_ses.hud.lockSeen = (int)lockWant;
+            s_ses.hud.recentreSeen = p->recentreSerial;
+            s_ses.hud.spaceSerialSeen = s_xs.spaceSerial;
+            s_xs.hudPlacements++;
+            s_xs.hudYawDeg = psi * 57.29578f;
+            s_ses.dirty = true;
+            if (s_ses.cfg.log >= 1)
+                VrLog("vr-xr: HUD panel placed (%s): world, %.2f m, %.2f x %.2f m, yaw %.1f", why, dist, width, height,
+                      s_xs.hudYawDeg);
+        }
+        const float psi = s_ses.hud.anchorYaw, sn = sinf(psi), cs = cosf(psi);
+        q->space = frameSp;
+        q->pose.orientation.y = sinf(0.5f * psi);
+        q->pose.orientation.w = cosf(0.5f * psi);
+        q->pose.position.x = s_ses.hud.anchorP[0] - dist * sn;
+        q->pose.position.y = s_ses.hud.anchorP[1] - down;
+        q->pose.position.z = s_ses.hud.anchorP[2] - dist * cs;
+    }
+    if (s_ses.hud.lockSeen != (int)lockWant && lockWant == VRPL_HEAD) s_ses.hud.lockSeen = (int)lockWant;
+    s_xs.hudLockNow = (int)lockWant;
+    s_ses.hud.lastShowTick = now;
+    return true;
+}
+
 static void VrSubmitBody(void* vp) {
     const VrXrSubmitIn* in = (const VrXrSubmitIn*)vp;
     if (!s_ses.begun) return; // a failed xrBeginFrame: waited stays set, the next VrXrWaitFrame closes this frame
@@ -3564,12 +3838,25 @@ static void VrSubmitBody(void* vp) {
     XrCompositionLayerProjectionView pv[2];
     memset(pv, 0, sizeof(pv));
     int kind = 0; // 0 = no layer, 1 = new eyes, 2 = the last layer again
+    bool hud = false; // the HUD quad goes after the projection
+    XrCompositionLayerQuad hq;
+    memset(&hq, 0, sizeof(hq));
     if (s_ses.shouldRender) {
+        // the HUD copy first (its copy-fence End is issued again by the eye copy, which then covers both)
+        if (in) hud = VrHudPrepare(in, sp, &hq);
+        if (s_owner != VRXO_DEVICE) return;
         if (in && in->eyes && in->views.ok && VrSesCopyEyes(in, pv)) kind = 1;
         if (s_owner != VRXO_DEVICE) return; // the copy ended the session
         if (!kind && s_ses.lastValid && s_ses.lastSpace == sp) { // a held layer is sent in its own space only
-            memcpy(pv, s_ses.last, sizeof(pv));
-            kind = 2;
+            // with the HUD quad showing (a loading screen: the game window is hidden), the held world goes after
+            // ProjHoldMs, so the quad stands over black
+            const long long holdNs = in ? (long long)in->projHoldMs * 1000000LL : 0;
+            if (hud && (long long)(s_ses.displayTime - s_ses.lastTime) >= holdNs) {
+                s_xs.projOmitted++;
+            } else {
+                memcpy(pv, s_ses.last, sizeof(pv));
+                kind = 2;
+            }
         }
     }
     XrCompositionLayerProjection layer;
@@ -3579,14 +3866,17 @@ static void VrSubmitBody(void* vp) {
     layer.space = sp;
     layer.viewCount = 2;
     layer.views = pv;
-    const XrCompositionLayerBaseHeader* layers[1] = {(const XrCompositionLayerBaseHeader*)&layer};
+    const XrCompositionLayerBaseHeader* layers[2];
+    UINT nLayers = 0;
+    if (kind) layers[nLayers++] = (const XrCompositionLayerBaseHeader*)&layer;
+    if (hud) layers[nLayers++] = (const XrCompositionLayerBaseHeader*)&hq;
     XrFrameEndInfo ei;
     memset(&ei, 0, sizeof(ei));
     ei.type = XR_TYPE_FRAME_END_INFO;
     ei.displayTime = s_ses.displayTime;
     ei.environmentBlendMode = s_ses.blend;
-    ei.layerCount = kind ? 1 : 0;
-    ei.layers = kind ? layers : NULL;
+    ei.layerCount = nLayers;
+    ei.layers = nLayers ? layers : NULL;
     s_devCall = "xrEndFrame";
     const XrResult r = s_ses.fn.endFrame(s_ses.session, &ei);
     s_ses.waited = s_ses.begun = false;
@@ -3595,7 +3885,27 @@ static void VrSubmitBody(void* vp) {
     if (XR_FAILED(r)) {
         VrSesFrameErr("xrEndFrame", r);
         if (kind == 1) s_ses.lastValid = false; // the released image holds eyes no sent layer describes
+        if (hud) {
+            s_xs.endFailsWithPanels++;
+            if (++s_ses.hud.endFailRow >= 2 && !s_xs.panelsLatched) {
+                char res[96];
+                s_xs.panelsLatched = true;
+                _snprintf_s(s_xs.panelsWhy, sizeof(s_xs.panelsWhy), _TRUNCATE, "xrEndFrame refused the HUD quad twice (%s)",
+                            VrSesRes(r, res, sizeof(res)));
+                VrLog("vr-xr: %s: panels off for this session", s_xs.panelsWhy);
+            }
+            s_ses.dirty = true;
+        }
+        s_ses.hud.sentLast = false;
+        VrHudNoteShown(false);
     } else {
+        s_ses.hud.endFailRow = 0;
+        s_ses.hud.sentLast = hud;
+        VrHudNoteShown(hud);
+        if (hud) {
+            s_xs.hudLayers++;
+            if (!in->hud.fresh) s_xs.hudHeldLayers++;
+        }
         VrSesNote(r, "xrEndFrame");
         if (!s_ses.frameErr) s_ses.errRow = 0; // a clean frame: no failed call since its xrWaitFrame
         if (kind == 1) {
@@ -3697,6 +4007,7 @@ const char* VrXrStartSession(const char* why) {
     memset(&s_xs, 0, sizeof(s_xs));
     s_xs.attempts = attempts + 1;
     s_xs.localTiltDeg = -1.0f; // no level check yet
+    s_xs.hudLockNow = -1;      // no HUD quad sent yet
     s_xs.phase = VRXP_BRINGUP;
     s_xs.startTick = GetTickCount();
     VrSesStage("start");

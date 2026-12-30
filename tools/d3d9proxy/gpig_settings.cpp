@@ -28,11 +28,12 @@
 // ForceWindowed, Log, and the stereo rows Stereo, MirrorMode, MirrorFps, TestFovLeft, TestFovRight, TestFovUp, TestFovDown, TestIpdMm,
 // CullMarginDeg, WorldScale, the Mooch steering rows MoochSteer .. MoochLeanSettleSec, the first-person rows FirstPerson ..
 // FpStanceFlatTest (gpig_vr_fp.cpp; FoursKey is a K_HOTKEY row, slot GPHK_VR_FOURS), the body rows FpBody ..
-// FpBodyDebugBone (gpig_vr_body.cpp), NoiseInVR, GlowEyeFix, PolyEyeFix, RefractEyeFix, FlaresInVR, FlareAlphaVR, ProjEyeFix,
+// FpBodyDebugBone (gpig_vr_body.cpp), the HUD panel rows Panels .. PanelFlatTest (gpig_vr_hud.cpp), NoiseInVR, GlowEyeFix, PolyEyeFix, RefractEyeFix, FlaresInVR, FlareAlphaVR, ProjEyeFix,
 // FadeEyeFix; user-only rows except the stereo tuning rows (the per-eye fixes and the flare strength; NoiseInVR and
 // FlaresInVR stay user-only), WorldScale, the Mooch tuning rows (all but MoochSteer and MoochView), the first-person tuning
-// rows and the body's eye forward and debug rows on kMcpRows; status block + Enter VR / Exit VR, Recenter, Builder log,
-// Apply size, Run probe and Stereo buttons under the last row.
+// rows, the body's eye forward and debug rows and the HUD panel geometry rows, ProjHoldMs and HudMarkerScale on
+// kMcpRows; status block + Enter VR / Exit VR, Recenter, Builder log, Apply size, Run probe and Stereo buttons under the
+// last row.
 //   * W_LIVE options are applied immediately on the game's main thread (the overlay UI runs there) through the
 //     proxy's ProxyApply* functions, which re-check every patch site before touching it.
 //   * Other options only change the staged value; the badge says when it takes effect.
@@ -728,6 +729,42 @@ static const char* A_VrBodyDbgBone(double v) {
     return ((v >= 0 && v <= (double)kVrFpBodyDbgBoneMax) || v == 255) ? VrStoreU(&g_vr.cfg.fpBodyDbgBone, (UINT)v)
                                                                        : "0 .. 34, or 255 = off";
 }
+// panel rows (gpig_vr_hud.cpp reads them at every Present and in its render hooks; F1 copies the HUD geometry and
+// ProjHoldMs into each XR frame's submit). Panels, HudLock, Hud2dAlphaFix, FadeInEyes, BrightnessInEyes, HudMarkersInEyes and
+// PanelFlatTest are user-only (code patches and what the user sees); the geometry rows, ProjHoldMs and HudMarkerScale
+// are on kMcpRows.
+static double G_VrPanels() { return g_vr.cfg.panels; }
+static const char* A_VrPanels(double v) { return VrStoreU(&g_vr.cfg.panels, v != 0 ? 1 : 0); }
+static double G_VrHudLock() { return g_vr.cfg.hudLock; }
+static const char* A_VrHudLock(double v) { return (v >= 0 && v < (double)VRPL_COUNT) ? VrStoreU(&g_vr.cfg.hudLock, (UINT)v) : "world or head"; }
+static int Ch_VrHudLock(int* out, int max) { int n = 0; for (int i = 0; i < VRPL_COUNT && n < max; i++) out[n++] = i; return n; }
+static const char* Nm_VrHudLock(int v, char* buf, size_t cap) {
+    strncpy_s(buf, cap, v == VRPL_HEAD ? "head (always in view)" : "world (placed in front of you)", _TRUNCATE);
+    return buf;
+}
+static void Ini_VrHudLock(int v, wchar_t* buf, size_t cap) { VrAsciiIni(VrHudLockName((UINT)v), buf, cap); }
+static double G_VrHudDist() { return g_vr.cfg.hudDist; }
+static const char* A_VrHudDist(double v) { return (v >= kVrHudDistMin && v <= kVrHudDistMax) ? VrStoreF(&g_vr.cfg.hudDist, v) : "0.3 .. 5"; }
+static double G_VrHudWidth() { return g_vr.cfg.hudWidth; }
+static const char* A_VrHudWidth(double v) { return (v >= kVrHudWidthMin && v <= kVrHudWidthMax) ? VrStoreF(&g_vr.cfg.hudWidth, v) : "0.2 .. 5"; }
+static double G_VrHudDown() { return g_vr.cfg.hudDown; }
+static const char* A_VrHudDown(double v) { return (v >= kVrHudDownMin && v <= kVrHudDownMax) ? VrStoreF(&g_vr.cfg.hudDown, v) : "-1 .. 1"; }
+static double G_VrProjHold() { return g_vr.cfg.projHoldMs; }
+static const char* A_VrProjHold(double v) { return (v >= 0 && v <= (double)kVrProjHoldMsMax) ? VrStoreU(&g_vr.cfg.projHoldMs, (UINT)v) : "0 .. 2000"; }
+static double G_VrHudAlpha() { return g_vr.cfg.hudAlphaFix; }
+static const char* A_VrHudAlpha(double v) { return VrStoreU(&g_vr.cfg.hudAlphaFix, v != 0 ? 1 : 0); }
+static double G_VrFadeEyes() { return g_vr.cfg.fadeInEyes; }
+static const char* A_VrFadeEyes(double v) { return VrStoreU(&g_vr.cfg.fadeInEyes, v != 0 ? 1 : 0); }
+static double G_VrBrightEyes() { return g_vr.cfg.brightInEyes; }
+static const char* A_VrBrightEyes(double v) { return VrStoreU(&g_vr.cfg.brightInEyes, v != 0 ? 1 : 0); }
+static double G_VrPanelFlat() { return g_vr.cfg.panelFlatTest; }
+static const char* A_VrPanelFlat(double v) { return VrStoreU(&g_vr.cfg.panelFlatTest, v != 0 ? 1 : 0); }
+static double G_VrHudMkScale() { return g_vr.cfg.hudMarkerScale; }
+static const char* A_VrHudMkScale(double v) {
+    return (v >= kVrHudMarkerScaleMin && v <= kVrHudMarkerScaleMax) ? VrStoreF(&g_vr.cfg.hudMarkerScale, v) : "0.25 .. 4";
+}
+static double G_VrHudMarkers() { return g_vr.cfg.hudMarkersInEyes; }
+static const char* A_VrHudMarkers(double v) { return VrStoreU(&g_vr.cfg.hudMarkersInEyes, v != 0 ? 1 : 0); }
 static double G_KeyFours() { return GPHotkeyGet(GPHK_VR_FOURS); }
 static const char* A_KeyFours(double v) { return GPHotkeySet(GPHK_VR_FOURS, (int)v); }
 static double G_KeyNoclip() { return GPHotkeyGet(GPHK_NOCLIP); }
@@ -1370,6 +1407,47 @@ static const OptDesc kOpts[] = {
     {L"VR", L"FpBodyDebugBone", "  First person: body debug bone (255 = off)", K_UINT, W_LIVE, 0, 0, 255,
      "This bone (0 .. 34) collapsed onto its own origin, to see which part of the mesh it moves (flat test); 255 = off. "
      "Default 255.", G_VrBodyDbgBone, A_VrBodyDbgBone},
+    {L"VR", L"Panels", "  HUD panel in the headset", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = the game's HUD and menus (health, gadgets, pause and options menus, help text, loading screens) are drawn into "
+     "their own picture and shown in the headset as a flat panel; the desktop shows the same HUD as before. The screen "
+     "fades and the brightness setting then reach the 3D view too. 0 = the HUD stays on the desktop only. Default 1.",
+     G_VrPanels, A_VrPanels},
+    {L"VR", L"HudLock", "  HUD panel: lock", K_CHOICE, W_LIVE, 0, 0, 0,
+     "head = the HUD panel stays in front of your eyes as you look around; world = it is placed in the room in front of "
+     "you (when it first shows, after it was hidden for a second, after a recentre) and you turn your head to look at it. "
+     "Default head.", G_VrHudLock, A_VrHudLock, NULL, NULL, Ch_VrHudLock, Nm_VrHudLock, Ini_VrHudLock},
+    {L"VR", L"HudDistance", "  HUD panel: distance (m)", K_FLOAT, W_LIVE, OF_ON_RELEASE, 0.3f, 5.0f,
+     "How far the HUD panel is from your eyes, in metres (0.3 .. 5). Default 2.0.", G_VrHudDist, A_VrHudDist},
+    {L"VR", L"HudWidth", "  HUD panel: width (m)", K_FLOAT, W_LIVE, OF_ON_RELEASE, 0.2f, 5.0f,
+     "The HUD panel's width in metres (0.2 .. 5); its height follows the game picture's shape. Default 1.6.", G_VrHudWidth,
+     A_VrHudWidth},
+    {L"VR", L"HudDown", "  HUD panel: below eye height (m)", K_FLOAT, W_LIVE, OF_ON_RELEASE, -1.0f, 1.0f,
+     "How far the HUD panel's centre sits below your eye height, in metres (-1 .. 1; negative = above). Default 0.1.",
+     G_VrHudDown, A_VrHudDown},
+    {L"VR", L"ProjHoldMs", "  HUD panel: world hold without new frames (ms)", K_UINT, W_LIVE, OF_ON_RELEASE, 0, 2000,
+     "While the HUD panel shows and the game draws no world (loading screens), the last world picture stays this long, "
+     "then the panel stands over black (0 .. 2000 ms). Default 250.", G_VrProjHold, A_VrProjHold},
+    {L"VR", L"Hud2dAlphaFix", "  HUD panel: exact transparency", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = while the HUD draws into its panel picture, the transparency of each element is recorded exactly (so "
+     "translucent parts look as on the desktop). 0 = the game's own blending only (for comparison). Default 1.",
+     G_VrHudAlpha, A_VrHudAlpha},
+    {L"VR", L"FadeInEyes", "  HUD panel: screen fades in the 3D view", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = the game's screen fades (death, level change) darken the 3D view in the headset together with the HUD panel. "
+     "Default 1.", G_VrFadeEyes, A_VrFadeEyes},
+    {L"VR", L"BrightnessInEyes", "  HUD panel: brightness setting in the 3D view", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = the brightness setting of the game's options also applies to the 3D view in the headset. Default 1.",
+     G_VrBrightEyes, A_VrBrightEyes},
+    {L"VR", L"HudMarkersInEyes", "  HUD panel: markers in the 3D view", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = the HUD elements the game places on a point in the world (target reticle, scanner box, object labels) are drawn "
+     "into each eye at that point, so they line up with the world and with your aim; the rest of the HUD stays on the "
+     "panel. 0 = everything on the panel. Default 1.", G_VrHudMarkers, A_VrHudMarkers},
+    {L"VR", L"HudMarkerScale", "  HUD panel: marker size in the 3D view", K_FLOAT, W_LIVE, OF_ON_RELEASE, 0.25f, 4.0f,
+     "Size of the markers drawn into the 3D view (0.25 .. 4): 1 = the size they have on the HUD panel; the "
+     "scanner box's corners follow the scanned object. Default 1.",
+     G_VrHudMkScale, A_VrHudMkScale},
+    {L"VR", L"PanelFlatTest", "  HUD panel: flat test", K_BOOL, W_LIVE, 0, 0, 1,
+     "1 = the HUD panel's picture and its desktop composite run without a headset (the desktop should look the same; the "
+     "MCP vr.capture part=hud shows the panel picture). Default 0.", G_VrPanelFlat, A_VrPanelFlat},
     {L"VR", L"NoiseInVR", "  Noise overlay in stereo", K_CHOICE, W_LIVE, 0, 0, 0,
      "The screen noise overlay while stereo is on: same in both eyes (the engine's random state is put back for the right "
      "eye), off (the noise flag is cleared for the eye loop; the engine's random state is the same in both eyes), or engine "
@@ -1400,7 +1478,7 @@ static const OptDesc kOpts[] = {
      "the colour the right eye gets, so neither eye shows an old picture. Default 1.", G_VrFade, A_VrFade},
 };
 static const int kOptN = (int)(sizeof(kOpts) / sizeof(kOpts[0]));
-// 162 rows (80 of them [VR]); every per-row array is sized by kOptMax
+// 174 rows (92 of them [VR]); every per-row array is sized by kOptMax
 
 enum { kOptMax = 224 };
 static_assert(sizeof(kOpts) / sizeof(kOpts[0]) <= kOptMax, "g_val/g_err/... hold kOptMax rows: raise kOptMax");
@@ -1770,6 +1848,13 @@ static const OptDefault kDefaults[] = {
     {L"VR", L"FpShadow", kDefVrFpShadow},         {L"VR", L"FpBodyJetpack", kDefVrFpBodyJetpack},
     {L"VR", L"FpBodyFlatTest", kDefVrFpBodyFlat}, {L"VR", L"FpBodyDebugMask", kDefVrFpBodyDbgMask},
     {L"VR", L"FpBodyDebugBone", kDefVrFpBodyDbgBone},
+    // panels: kDefVr* (gpig_vr.h)
+    {L"VR", L"Panels", kDefVrPanels},             {L"VR", L"HudLock", kDefVrHudLock},
+    {L"VR", L"HudDistance", kDefVrHudDist},       {L"VR", L"HudWidth", kDefVrHudWidth},
+    {L"VR", L"HudDown", kDefVrHudDown},           {L"VR", L"ProjHoldMs", kDefVrProjHoldMs},
+    {L"VR", L"Hud2dAlphaFix", kDefVrHudAlphaFix}, {L"VR", L"FadeInEyes", kDefVrFadeInEyes},
+    {L"VR", L"BrightnessInEyes", kDefVrBrightInEyes}, {L"VR", L"PanelFlatTest", kDefVrPanelFlatTest},
+    {L"VR", L"HudMarkersInEyes", kDefVrHudMarkersInEyes}, {L"VR", L"HudMarkerScale", kDefVrHudMarkerScale},
 };
 static const float kDefaultHlColor[4] = {1.0f, 0.45f, 0.1f, 0.6f}; // g_gp initializer (gpig_core.cpp)
 
@@ -2015,6 +2100,9 @@ static const wchar_t* const kMcpRows[][2] = {
     // [VR] body tuning: the headless eye forward and the two debug rows (they act in the flat test only; FpBody, FpShadow,
     // FpBodyJetpack and FpBodyFlatTest stay user-only: they decide what the user sees of Darwin and arm patch sites)
     {L"VR", L"FpBodyEyeForward"}, {L"VR", L"FpBodyDebugMask"}, {L"VR", L"FpBodyDebugBone"},
+    // [VR] HUD panel geometry and the world hold (no patch; Panels, HudLock and the fixes stay user-only)
+    {L"VR", L"HudDistance"}, {L"VR", L"HudWidth"}, {L"VR", L"HudDown"}, {L"VR", L"ProjHoldMs"},
+    {L"VR", L"HudMarkerScale"},
 };
 static bool McpListed(const OptDesc& o) {
     for (size_t k = 0; k < sizeof(kMcpRows) / sizeof(kMcpRows[0]); k++)

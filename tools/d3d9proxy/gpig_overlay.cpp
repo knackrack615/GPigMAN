@@ -588,6 +588,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
     DWORD tid = GetCurrentThreadId();
     if (!g_tidPresent) { g_tidPresent = tid; GPLog("thread: first Present on tid %u (main %u)", tid, g_mainTid); }
     if (tid == g_mainTid) {
+        VrHudCloseOrphan(dev); // [VR] a HUD-target bind left open by an exception: closed before any ImGui draw
         ProxyCamDistFrame(); // v9.2: camera distance ease, once per Present (one Present per game update)
         ProxyMapNamesFrame(); // v9.5 misc: msc_leveld name cache (rebuilds only when the table / file system / text changed)
         GPDrainFrame();

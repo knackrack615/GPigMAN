@@ -75,6 +75,7 @@ static const wchar_t* const kFpEyeSourceIni[VRFE_COUNT] = {L"button", L"body", L
 static const wchar_t* const kFpMoveDirIni[VRFD_COUNT] = {L"head", L"body"};
 static const wchar_t* const kFpHideIni[VRFH_COUNT] = {L"all", L"body", L"none"};
 static const wchar_t* const kFpBodyIni[VRFB_COUNT] = {L"off", L"hands", L"headless"};
+static const wchar_t* const kHudLockIni[VRPL_COUNT] = {L"world", L"head"};
 static const wchar_t* const kFpShadowIni[VRFSH_COUNT] = {L"auto", L"stock"};
 const char* VrBackendName(UINT b) { return b == VRB_OPENXR ? "openxr" : b == VRB_HELPER64 ? "helper64" : b == VRB_OPENVR ? "openvr" : "?"; }
 const char* VrLoaderName(UINT l) { return l == VRL_DIRECT ? "direct" : l == VRL_KHRONOS ? "khronos" : "?"; }
@@ -304,6 +305,18 @@ void VrCoreReadIni(const wchar_t* ini) {
     c.fpBodyFlat = kDefVrFpBodyFlat;
     c.fpBodyDbgMask = kDefVrFpBodyDbgMask;
     c.fpBodyDbgBone = kDefVrFpBodyDbgBone;
+    c.panels = kDefVrPanels;
+    c.hudLock = kDefVrHudLock;
+    c.hudDist = kDefVrHudDist;
+    c.hudWidth = kDefVrHudWidth;
+    c.hudDown = kDefVrHudDown;
+    c.projHoldMs = kDefVrProjHoldMs;
+    c.hudAlphaFix = kDefVrHudAlphaFix;
+    c.fadeInEyes = kDefVrFadeInEyes;
+    c.brightInEyes = kDefVrBrightInEyes;
+    c.panelFlatTest = kDefVrPanelFlatTest;
+    c.hudMarkersInEyes = kDefVrHudMarkersInEyes;
+    c.hudMarkerScale = kDefVrHudMarkerScale;
     if (!ini || !ini[0]) return;
     c.enabled = GetPrivateProfileIntW(L"VR", L"Enabled", kDefVrEnabled, ini) != 0;
     wchar_t v[64];
@@ -441,6 +454,22 @@ void VrCoreReadIni(const wchar_t* ini) {
     c.fpBodyDbgMask = dm < 0 ? 0 : dm > (int)kVrFpBodyDbgMaskMax ? kVrFpBodyDbgMaskMax : (UINT)dm;
     const int db = (int)GetPrivateProfileIntW(L"VR", L"FpBodyDebugBone", kDefVrFpBodyDbgBone, ini);
     c.fpBodyDbgBone = db >= 0 && db <= (int)kVrFpBodyDbgBoneMax ? (UINT)db : kDefVrFpBodyDbgBone; // anything else = off
+    // panels (all live)
+    c.panels = GetPrivateProfileIntW(L"VR", L"Panels", kDefVrPanels, ini) != 0;
+    GetPrivateProfileStringW(L"VR", L"HudLock", L"", v, 64, ini);
+    TrimW(v);
+    c.hudLock = ParseNamed(v, kHudLockIni, VRPL_COUNT, kDefVrHudLock);
+    c.hudDist = ReadFloat(ini, L"HudDistance", kDefVrHudDist, kVrHudDistMin, kVrHudDistMax);
+    c.hudWidth = ReadFloat(ini, L"HudWidth", kDefVrHudWidth, kVrHudWidthMin, kVrHudWidthMax);
+    c.hudDown = ReadFloat(ini, L"HudDown", kDefVrHudDown, kVrHudDownMin, kVrHudDownMax);
+    const int ph = (int)GetPrivateProfileIntW(L"VR", L"ProjHoldMs", kDefVrProjHoldMs, ini);
+    c.projHoldMs = ph < 0 ? 0 : ph > (int)kVrProjHoldMsMax ? kVrProjHoldMsMax : (UINT)ph;
+    c.hudAlphaFix = GetPrivateProfileIntW(L"VR", L"Hud2dAlphaFix", kDefVrHudAlphaFix, ini) != 0;
+    c.fadeInEyes = GetPrivateProfileIntW(L"VR", L"FadeInEyes", kDefVrFadeInEyes, ini) != 0;
+    c.brightInEyes = GetPrivateProfileIntW(L"VR", L"BrightnessInEyes", kDefVrBrightInEyes, ini) != 0;
+    c.panelFlatTest = GetPrivateProfileIntW(L"VR", L"PanelFlatTest", kDefVrPanelFlatTest, ini) != 0;
+    c.hudMarkersInEyes = GetPrivateProfileIntW(L"VR", L"HudMarkersInEyes", kDefVrHudMarkersInEyes, ini) != 0;
+    c.hudMarkerScale = ReadFloat(ini, L"HudMarkerScale", kDefVrHudMarkerScale, kVrHudMarkerScaleMin, kVrHudMarkerScaleMax);
 }
 
 // DllMain, after the proxy's version line (no other thread runs yet): the config as read, only with Enabled=1
@@ -490,6 +519,10 @@ void VrCoreLogConfig() {
           "FpBodyDebugBone=%u",
           VrBodyModeName(c.fpBody), c.fpBodyEyeF, VrBodyShadowName(c.fpShadow), c.fpBodyJetpack, c.fpBodyFlat, c.fpBodyDbgMask,
           c.fpBodyDbgBone);
+    VrLog("vr: [VR] Panels=%u HudLock=%s HudDistance=%.2f HudWidth=%.2f HudDown=%.2f ProjHoldMs=%u Hud2dAlphaFix=%u "
+          "FadeInEyes=%u BrightnessInEyes=%u HudMarkersInEyes=%u HudMarkerScale=%.2f PanelFlatTest=%u",
+          c.panels, VrHudLockName(c.hudLock), c.hudDist, c.hudWidth, c.hudDown, c.projHoldMs, c.hudAlphaFix, c.fadeInEyes,
+          c.brightInEyes, c.hudMarkersInEyes, c.hudMarkerScale, c.panelFlatTest);
     if (s_runtimeWhy[0]) VrLog("vr: [VR] Runtime path not used: %s (Runtime=%s)", s_runtimeWhy, VrRuntimeSelName(c.runtime));
     if (s_lockModeRaw != c.lockMode)
         VrLog("vr: [VR] LockMode=%u is not a mode (0 dynamic, 1 upload, 2 discard): upload", s_lockModeRaw);
@@ -1005,6 +1038,7 @@ void VrCoreExitVr(const char* why) {
 
 void VrCoreRecenter() {
     VrRenderRecenter();
+    VrHudRecenter(); // a world-locked HUD panel is placed in front again
     VrLog("vr-mode: recentre requested (applied at the next head pose)");
 }
 
@@ -1487,6 +1521,35 @@ static void UiBodyLine(const GPVrState& s) {
                            (unsigned long)b.changedOnRestore, b.cpuSegs, b.buildPass, b.flatWhy[0] ? " | " : "", b.flatWhy);
 }
 
+// HUD panel (gpig_vr_hud.cpp + the XR quad): red after a gate refusal, an exception or a block; amber while a headset
+// session or the flat test wants it and it is not armed; nothing with Panels=0
+static void UiHudLine(const GPVrState& s) {
+    const VrHudStatus& h = s.hud;
+    const VrConfig& c = s.cfg;
+    if (!c.panels) return;
+    if (h.gateDone && !h.gateOk) { ImGui::TextColored(kVrRed, "HUD panel: off (%s)", h.gateWhy); return; }
+    if (h.faulted) { ImGui::TextColored(kVrRed, "HUD panel: exception at %s: off for this run", h.faultWhere); return; }
+    if (h.state == VRHS_BLOCKED) { ImGui::TextColored(kVrRed, "HUD panel: blocked: %s (Panels off and on retries)", h.why); return; }
+    const VrXrStatus& x = s.xr;
+    const bool session = x.phase == VRXP_SESSION;
+    if (h.state != VRHS_ARMED) {
+        if (session || c.panelFlatTest)
+            ImGui::TextColored(kVrAmber, "HUD panel: not armed%s%s", h.why[0] ? ": " : "", h.why);
+        else
+            ImGui::TextDisabled("HUD panel: waits for Enter VR (%s lock, %.1f m, %.2f m wide)", VrHudLockName(c.hudLock),
+                                c.hudDist, c.hudWidth);
+        return;
+    }
+    ImGui::TextDisabled("HUD panel: %s | target %ux%u (gen %u) | binds %lu, frames %lu | %s lock%s | quads %lu (held %lu), "
+                        "placements %lu, world omitted %lu%s%s",
+                        h.flat ? "flat test" : "armed", h.rtW, h.rtH, h.rtGen, (unsigned long)h.binds, (unsigned long)h.frames,
+                        x.hudLockNow == VRPL_HEAD ? "head" : x.hudLockNow == VRPL_WORLD ? "world" : VrHudLockName(c.hudLock),
+                        c.hudLock == VRPL_HEAD && session && !x.viewOk ? " (no VIEW space: world)" : "",
+                        (unsigned long)x.hudLayers, (unsigned long)x.hudHeldLayers, (unsigned long)x.hudPlacements,
+                        (unsigned long)x.projOmitted, x.hudFailed ? " | swapchain: " : x.panelsLatched ? " | " : "",
+                        x.hudFailed ? x.hudWhy : x.panelsLatched ? x.panelsWhy : "");
+}
+
 static void UiGateLines(const GPVrState& s) {
     static const char* const kGate[VRG_COUNT] = {"EX", "LOCK", "SWITCH", "S7", "TICK"};
     for (int g = 0; g < VRG_COUNT; g++)
@@ -1511,7 +1574,7 @@ static void UiButtons(const GPVrState& s) {
             else
                 ImGui::SetTooltip("Starts a headset session on the [VR] Runtime: the eye size switches to the runtime's recommended\n"
                                   "size x RenderScale (Resolution=auto; one dropped frame), stereo arms, the headset paces the\n"
-                                  "game. The HUD, menus and movies stay on the desktop.");
+                                  "game. The HUD and menus show on a panel (Panels); movies stay on the desktop.");
         }
         if (enter && !ew) {
             const char* r = VrCoreEnterVr("Settings");
@@ -1637,6 +1700,7 @@ void VrCoreDrawSettingsStatus() {
     UiMoochLine(s_ui);
     UiFpLine(s_ui);
     UiBodyLine(s_ui);
+    UiHudLine(s_ui);
     UiDeviceLine(s_ui);
     UiSizeLines(s_ui);
     UiVaLine(s_ui);

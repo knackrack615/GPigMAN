@@ -37,6 +37,9 @@
 //                     mask around the world pass, the head collapse in the eye loop with the shadow casters' stock
 //                     skeleton (O1), the shadow pre-pass wrap (FpShadow=auto, XGameWnd slot 12), the flat test and the
 //                     debug rows, the backstop restores
+//   gpig_vr_hud.cpp   the HUD panel: the game's HUD and menus drawn into their own render target (U1 walker callback,
+//                     U2 EndFrame, U3 separate-alpha forcing), its desktop composite, the screen fade and brightness
+//                     filter on the target and the eye images, the target's event query and its part of the submit
 //   gpig_vr_xr.cpp    OpenXR runtime selection, direct negotiation, the Probe thread, the D3D11 devices, the D3D11 side of
 //                     the share test; the headset session (bring-up thread, the session state machine and the frame
 //                     functions on the device thread, the D3D11 copy of the eye texture into the swapchain, teardown)
@@ -209,6 +212,28 @@ enum { VRFSH_AUTO = 0, VRFSH_STOCK = 1, VRFSH_COUNT };
 static const UINT kDefVrFpBody = VRFB_OFF, kDefVrFpShadow = VRFSH_STOCK, kDefVrFpBodyJetpack = 0, kDefVrFpBodyFlat = 0,
                   kDefVrFpBodyDbgMask = 0, kVrFpBodyDbgMaskMax = 63, kDefVrFpBodyDbgBone = 255, kVrFpBodyDbgBoneMax = 34;
 static const float kDefVrFpBodyEyeF = 0.065f; // range kVrFpEyeFMin .. kVrFpEyeFMax
+// Panel keys (gpig_vr_hud.cpp and gpig_vr_xr.cpp act on them, all live). Panels: 1 = the game's HUD and menus (XHUDWnd)
+// are drawn into their own render target and shown in the headset as a quad layer (the desktop gets the same picture
+// composited over the world); 0 = projection-only frames (the HUD reaches the desktop only). HudLock: head = the HUD
+// quad sits in the VIEW space (always in view), world = it is placed in the room in front of the head (first show, after
+// 1 s hidden, a recentre, an app-space change, a HudLock change). HudDistance / HudWidth / HudDown: the quad's distance,
+// width and drop below eye height in metres (its height follows the render target's aspect). ProjHoldMs: while the HUD
+// quad shows and no new eyes arrive (loading screens: the game window is hidden), the last projection layer is held this
+// long, then omitted (the HUD quad over black). Hud2dAlphaFix: the separate-alpha blend states are forced while the HUD
+// draws into its target (exact coverage alpha for the composite). FadeInEyes / BrightnessInEyes: the game's screen fade
+// and brightness filter are applied to the eye images (the fade widget is taken out of the HUD pass and applied to the
+// eyes and the HUD target). HudMarkersInEyes: the HUD elements the game places on a world point (target reticle,
+// scanner box, object labels) are drawn into each eye at that point instead of on the panel, HudMarkerScale times the
+// angular size they have on the panel (the scanner box's corners follow the object's angular size). PanelFlatTest: the HUD
+// target and its desktop composite without a headset session (Ex device).
+enum { VRPL_WORLD = 0, VRPL_HEAD = 1, VRPL_COUNT };
+static const UINT kDefVrPanels = 1, kDefVrHudLock = VRPL_HEAD, kDefVrHudAlphaFix = 1, kDefVrFadeInEyes = 1,
+                  kDefVrBrightInEyes = 1, kDefVrPanelFlatTest = 0, kDefVrHudMarkersInEyes = 1, kDefVrProjHoldMs = 250,
+                  kVrProjHoldMsMax = 2000;
+static const float kDefVrHudDist = 2.0f, kVrHudDistMin = 0.3f, kVrHudDistMax = 5.0f;
+static const float kDefVrHudWidth = 1.6f, kVrHudWidthMin = 0.2f, kVrHudWidthMax = 5.0f;
+static const float kDefVrHudDown = 0.1f, kVrHudDownMin = -1.0f, kVrHudDownMax = 1.0f;
+static const float kDefVrHudMarkerScale = 1.0f, kVrHudMarkerScaleMin = 0.25f, kVrHudMarkerScaleMax = 4.0f;
 
 struct VrConfig {                  // owner: gpig_vr_core.cpp (DllMain read; Settings appliers on the main thread)
     UINT enabled;                  // [VR] Enabled as read at launch (restart): 1 = Ex device + size lock + Probe
@@ -340,6 +365,17 @@ struct VrConfig {                  // owner: gpig_vr_core.cpp (DllMain read; Set
     UINT fpBodyFlat;               // [VR] FpBodyFlatTest (default 0)
     UINT fpBodyDbgMask;            // [VR] FpBodyDebugMask (0 .. 63, default 0)
     UINT fpBodyDbgBone;            // [VR] FpBodyDebugBone (0 .. 34, 255 = off; default 255)
+    // Panels (all live; Settings appliers write them on the main thread under VrLock; gpig_vr_hud.cpp reads them at every
+    // Present and in its render hooks, the XR side through VrXrSubmitIn). Ranges and defaults: kDefVrHud* / kVrHud*.
+    UINT panels;                   // [VR] Panels (default 1)
+    UINT hudLock;                  // [VR] HudLock VRPL_* (default head)
+    float hudDist, hudWidth, hudDown; // [VR] HudDistance (0.3 .. 5, 2.0) / HudWidth (0.2 .. 5, 1.6) / HudDown (-1 .. 1, 0.1)
+    UINT projHoldMs;               // [VR] ProjHoldMs (0 .. 2000, default 250)
+    UINT hudAlphaFix;              // [VR] Hud2dAlphaFix (default 1)
+    UINT fadeInEyes, brightInEyes; // [VR] FadeInEyes / BrightnessInEyes (default 1 / 1)
+    UINT panelFlatTest;            // [VR] PanelFlatTest (default 0)
+    UINT hudMarkersInEyes;         // [VR] HudMarkersInEyes (default 1)
+    float hudMarkerScale;          // [VR] HudMarkerScale (0.25 .. 4, default 1 = the angular size they have on the panel)
 };
 
 // ============================================================================================
@@ -559,7 +595,7 @@ enum { VRPS_STOCK = 0, VRPS_OURS = 1, VRPS_FOREIGN = 2 };
 // 0x665FD7) -> flare thunk (FlareEyeFix). Other bytes there, a failed write or another writer turn off only that fix's
 // gate; stereo arms and stays armed. fixPatch[] has VRFS_N entries (MCP vr.status stereo.fixPatches).
 enum { VRFS_FL1 = 0, VRFS_N };
-enum { VRCAP_SBS = 0, VRCAP_LEFT = 1, VRCAP_RIGHT = 2 }; // vr.capture parts of the eye texture
+enum { VRCAP_SBS = 0, VRCAP_LEFT = 1, VRCAP_RIGHT = 2, VRCAP_HUD = 3 }; // vr.capture parts: the eye texture, the HUD target
 struct VrStereoTiming {            // averages over the last published window (about 1 s)
     UINT frames;                   // eye loops with both copies in the window
     float tickHz;                  // game ticks per second in the window (frame stamp [0xAA75F0] delta / window seconds)
@@ -889,6 +925,42 @@ struct VrBodyStatus {
 };
 
 // ============================================================================================
+// HUD panel (owner: gpig_vr_hud.cpp; device thread, published at changes and about once per second). Sites: U1 = the
+// window walker's callback imm32 at 0x638FF1 (XHUDWnd binds the HUD target, back-buffer windows draw on the back buffer),
+// U2 = the live display vtable's EndFrame slot (XDisplay 0x6F84FC: unbind, desktop composite, fade / filter on the
+// target), U3 = device SetRenderState (vtable slot 57: separate-alpha forcing while bound; installed once, a forwarder
+// otherwise).
+// ============================================================================================
+enum { VRHS_OFF = 0, VRHS_ARMED, VRHS_BLOCKED };
+enum { VRHU_U1 = 0, VRHU_U2, VRHU_U3, VRHU_U4, VRHU_U5, VRHU_U6, VRHU_N }; // U4..U6: the eye markers (all-or-none each)
+// Eye marker diagnostics: the latest event per (widget, kind). kind 1 = position note (why: 0 projected, 1 reticle
+// direction, 2 dropped without a projection, 3 not recording, 4 nested, 5 table full, 6 no screen size); kind 2 =
+// dispatch of a widget with a position functor (why: 0 captured, 1 no eye layer, 2 outside the HUD pass, 3 inside a
+// captured widget, 4 no fresh record, 5 odd list or no room)
+enum { VR_MKDIAG_N = 48 };
+struct VrHudMkDiag { DWORD w, vt, fn, n, stamp; float out[2]; BYTE kind, why; };
+struct VrHudStatus {
+    int state; char why[128]; bool latched;       // VRHS_*; blocked: latched until Panels goes 0 -> 1 or a new session
+    bool gateDone, gateOk, fadeOk, filterOk; char gateWhy[96]; UINT sigs;
+    int site[VRHU_N];                             // VRPS_*
+    bool flat;                                    // armed by PanelFlatTest (no headset session)
+    UINT rtW, rtH, rtGen; DWORD rtHandle; long rtHr;
+    DWORD binds, frames, backAfter2d, rtNotBb, orphanBinds, writeClosed, unclassified, alphaForced;
+    DWORD lastUnclassifiedVt;
+    float fadeA, fadeRgb[3]; DWORD fadeRtApplied, fadeEyesApplied;
+    float filter[3]; bool filterOn; DWORD filterRtApplied, filterEyesApplied;
+    DWORD queryTimeouts; float queryWaitMsMax;
+    bool shown;                                   // the last XR frame sent the HUD quad
+    // eye markers (HudMarkersInEyes): gate, why the layer is off this frame, counters
+    bool mkGateOk; char mkGateWhy[96]; char mkWhy[96];
+    DWORD mkRecords, mkInfRecords, mkOverflow, mkDeferred, mkDrawn, mkNoGeom, mkComposites, mkEyeLost;
+    UINT mkLastN;                                 // markers drawn into the eyes in the last frame
+    float mkRectPpt[2];                           // the scan box's HUD projection pixels per view tangent (last measured)
+    VrHudMkDiag mkDiag[VR_MKDIAG_N];
+    bool faulted; char faultWhere[48];
+};
+
+// ============================================================================================
 // OpenXR session (owner: gpig_vr_xr.cpp). Phases: OFF -> BRINGUP (bring-up thread) -> SESSION (the device thread owns
 // every session object) -> TEARDOWN (teardown thread) -> OFF, or FAILED with why. The bring-up and teardown threads
 // publish g_vr.xr under VrLock with one copy per step; in SESSION the device thread publishes it (state changes at once,
@@ -917,12 +989,27 @@ struct VrXrFrame {
     long long period;             // XrFrameState::predictedDisplayPeriod (ns)
     UINT frame;                   // frames waited since the last xrBeginSession
 };
+// One panel source of an XR frame (a shared D3D9 render target, premultiplied alpha). show = the quad is sent this frame;
+// fresh = the target holds this frame's picture and its GPU work is done (copied into the panel swapchain); show without
+// fresh = the last released image is sent again.
+struct VrXrPanelIn {
+    bool show, fresh;
+    DWORD handle; UINT gen; UINT w, h; // shared handle, generation, size of the target (A8R8G8B8)
+    UINT lock;                    // VRPL_*
+    float dist, width, down;      // metres
+    UINT recentreSerial;          // + 1 per recentre request: world-locked panels are placed again
+};
 struct VrXrSubmitIn {
     bool eyes;                    // the eye texture holds this frame's pair, rendered with views; its GPU work is done
     DWORD handle;                 // shared handle of the eye texture (g_vr.stereo.eyeHandle)
     UINT gen;                     // eye texture generation (g_vr.stereo.eyeGen): another value = another texture
     UINT eyeW, eyeH;              // one eye; the texture is 2 * eyeW x eyeH, A8R8G8B8 (DXGI_FORMAT_B8G8R8A8_UNORM)
     VrXrViews views;              // the views the pair is rendered with (this frame's late latch)
+    // Panels (filled by F1 after the eye wait; zero = no panel, the frame is projection-only as before the panels)
+    bool renderRan;               // the game's render ran in this XR frame
+    VrXrViews head;               // F1's early views of this frame (the head pose for world-locked placement)
+    VrXrPanelIn hud;              // the HUD target (gpig_vr_hud.cpp VrHudPanelState)
+    UINT projHoldMs;              // [VR] ProjHoldMs at this frame
 };
 struct VrXrStatus {
     int phase;                    // VRXP_*
@@ -975,6 +1062,14 @@ struct VrXrStatus {
     // averages over the last published window (about 1 s)
     float hmdHz, waitMs, copyFenceMs, submitMs, predictMs;
     long long lastDisplayTime;
+    // HUD panel (quad layer): VIEW space for HudLock=head (viewWhy when it is missing: head lock falls back to world)
+    bool viewOk; char viewWhy[96];
+    bool hudFailed; char hudWhy[128];   // the HUD swapchain refused / stuck: no HUD quad until the size changes
+    bool panelsLatched; char panelsWhy[128]; // xrEndFrame refused frames with the HUD quad twice in a row: off this session
+    UINT hudSwapW, hudSwapH, hudSwapImages, hudSwapCreates;
+    DWORD hudCopies, hudOpenFails, hudLayers, hudHeldLayers, hudPlacements, projOmitted, endFailsWithPanels;
+    int hudLockNow;               // VRPL_* of the last sent HUD quad (-1 = none yet)
+    float hudYawDeg;              // world lock: the placement yaw
 };
 
 // ============================================================================================
@@ -1000,6 +1095,7 @@ struct GPVrState {
     VrMoochStatus mooch;           // owner: gpig_vr_mooch.cpp
     VrFpStatus fp;                 // owner: gpig_vr_fp.cpp
     VrBodyStatus body;             // owner: gpig_vr_body.cpp
+    VrHudStatus hud;               // owner: gpig_vr_hud.cpp
 };
 extern GPVrState g_vr;
 static inline bool VrExDeviceActive() { return g_vr.cfg.enabled && g_vr.d3d.exDevice && !g_vr.d3d.deviceDead; }
@@ -1047,6 +1143,7 @@ const char* VrModeStateName(int state);       // "off" / "starting" / ... / "res
 const char* VrLoopGateWhy();                  // main: F1 gate (evaluated once); NULL = ok
 bool VrLoopArm(bool on);                      // main: F1 rel32 at 0x6142FF; true = in the wanted state
 bool VrLoopInFrame();                         // main: between a successful VrXrWaitFrame and VrXrSubmit
+bool VrLoopRenderWindow();                    // main: in an XR frame after a successful VrXrBeginFrame (the render)
 bool VrLoopFrameTime(long long* displayTime, DWORD* stamp); // main: the XR frame in progress
 void VrLoopOnDetach();                        // DllMain detach: rel32 back where ours (memory write only)
 void VrLoopNoteMirrorBusy();                  // D4 (VrHook_Present): a desktop Present answered D3DERR_WASSTILLDRAWING
@@ -1154,6 +1251,17 @@ void VrRenderFrameViews(const VrXrViews* early);
 // F1 after the render: true = the eye texture holds this frame's pair (stamp), rendered with this frame's late-latched
 // views, and its GPU work is done (event query, waited at most timeoutMs); *out = handle, generation, eye size, views.
 bool VrRenderEyeWait(DWORD stamp, DWORD timeoutMs, VrXrSubmitIn* out);
+// HUD eye markers (gpig_vr_hud.cpp, inside the HUD pass of the render with this stamp). VrRenderHudEyePx: the pixel in
+// each eye half (0 = left) of the direction through the mono display pixel a, at the view depth of the world point P
+// (P = NULL: at infinity; a = NULL: P itself); 0 = no camera data of this render. VrRenderEyeSurfFor: the eye texture (AddRef), only when it
+// holds this render's pair. VrRenderEyeReissue: the eye event query again after later draws into the eye texture.
+int VrRenderHudEyePx(DWORD stamp, const float* P, const double a[2], double out[2][2]);
+// The eye images' pixels per unit of view tangent of this render: [eye][0] = x, [eye][1] = y; 0 = no data
+int VrRenderEyePxPerTan(DWORD stamp, double ppt[2][2]);
+// The mono camera of the latest render: right, up, forward axes and the eye (world); 1 = ok
+int VrRenderMonoAxes(double r[3], double u[3], double f[3], double E[3]);
+IDirect3DSurface9* VrRenderEyeSurfFor(DWORD stamp, UINT* w, UINT* h);
+void VrRenderEyeReissue(DWORD stamp);
 void VrRenderRecenter();                      // the next latch with valid views becomes the forward direction and origin
 const char* VrRenderBuilderLog();             // Settings button: builder-call log over 300 Presents (NULL = started)
 // Inside an XR frame with usable early views (VrRenderFrameViews) and a recentre done: the head relative to the recentre
@@ -1247,6 +1355,27 @@ const char* VrBodyModeName(UINT v);             // "off" / "hands" / "headless" 
 const char* VrBodyShadowName(UINT v);           // "auto" / "stock" (also the ini text)
 const char* VrBodyStateName(int st);            // "off" / "idle" / "active" / "flat"
 const char* VrBodyEntryName(int e);             // VRBD_*: "stock" / "hidden" / "drawn"
+
+// ---- gpig_vr_hud.cpp ----
+// Every function runs on the device thread (the game's main thread). Nothing acts with [VR] Enabled=0 or Panels=0.
+// Write window: the HUD target and the eye texture are written by the panel code only inside an XR frame after
+// xrBeginFrame (F1 render), or while no headset session exists (PanelFlatTest); a stock-limiter tick of a running session
+// draws the HUD on the back buffer as stock.
+void VrHudFrame(IDirect3DDevice9* dev);         // VrHook_Present after VrRenderFrame: gate, sites arm / disarm, target
+void VrHudCloseOrphan(IDirect3DDevice9* dev);   // overlay Hook_Present, first: a bind left open by an exception is closed
+// VrEye1Post, after the right eye's copy: the screen fade and the brightness filter over the eye texture (2w x h)
+void VrHudEyePost(IDirect3DDevice9* dev, IDirect3DSurface9* eyeSurf, UINT w, UINT h);
+void VrHudEndRender(DWORD stamp, bool renderRan); // F1 after the render: the HUD target's event query
+// F1 after the eye wait: the HUD part of the submit (waits at most timeoutMs for the target's GPU work)
+void VrHudPanelState(DWORD stamp, bool renderRan, DWORD timeoutMs, VrXrPanelIn* out);
+void VrHudNoteShown(bool shown);                // gpig_vr_xr.cpp after xrEndFrame: the HUD quad went out
+void VrHudRecenter();                           // VrCoreRecenter / Settings: world-locked panels placed again
+void VrHudPreReset();                           // before a Reset: the target, its query and state block released
+void VrHudOnDeviceGone(const char* why);        // device recreate / dead: released, sites disarmed
+void VrHudOnDetach();                           // DllMain detach: site memory back where ours, no D3D call, no log
+bool VrHudCaptureSource(IDirect3DSurface9** surf, RECT* rc, char* why, size_t cap); // vr.capture part=hud
+const char* VrHudStateName(int st);             // "off" / "armed" / "blocked"
+const char* VrHudLockName(UINT v);              // "world" / "head" (also the ini text)
 
 // ---- d3d9proxy.cpp ----
 // Main thread. on: install the 0x46C0EF hook (Hook_GameplaySetVp) when it is not in place (BytesAt check of the stock call);
